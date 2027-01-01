@@ -25,8 +25,6 @@ from aiogram.types import (
     FSInputFile,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
-    InlineQueryResultArticle,
-    InputTextMessageContent,
 )
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.responses import FileResponse, StreamingResponse
@@ -44,17 +42,17 @@ GITHUB_FILE = os.getenv("GITHUB_FILE", "db.json").strip()
 JAMENDO_CLIENT_ID = os.getenv("JAMENDO_CLIENT_ID", "").strip()
 LOCAL_DB_FILE = Path(GITHUB_FILE)
 MAX_TG_FILE_BYTES = 20 * 1024 * 1024  # Telegram Bot API limit for streaming/sending
-SEARCH_CACHE_TTL = 900  # 15 minutes
-TRACKS_PER_PAGE = 5
+RETRY_CACHE_TTL = 900  # 15 minutes
 
 db_lock = asyncio.Lock()
 db_cache = {"users": [], "tracks": [], "playlists": []}
 db_sha = None
-search_cache: dict[int, tuple[float, dict]] = {}  # tg_user_id -> (expires_at, {"query", "results", "filter"})
-meta_pick_cache: dict[int, tuple[float, list[dict]]] = {}  # tg_user_id -> (expires_at, [{title, artist, album, year, cover_url}])
+# track_id -> (expires_at, {"candidates": [...], "tried": set[str], "chat_id": int})
+retry_cache: dict[int, tuple[float, dict]] = {}
 
 URL_RE = re.compile(r"https?://[^\s<>]+", re.IGNORECASE)
 BANDCAMP_TRACK_RE = re.compile(r'href="(https://[a-zA-Z0-9\-]+\.bandcamp\.com/track/[^"?#]+)', re.IGNORECASE)
+WORD_RE = re.compile(r"[a-zа-яё0-9]+", re.IGNORECASE)
 
 
 def gh_headers() -> dict:
@@ -171,9 +169,7 @@ def fmt_duration(sec: Optional[int | float]) -> str:
     total = int(sec)
     m, s = divmod(total, 60)
     h, m = divmod(m, 60)
-    if h:
-        return f"{h}:{m:02d}:{s:02d}"
-    return f"{m}:{s:02d}"
+    return f"{h}:{m:02d}:{s:02d}" if h else f"{m}:{s:02d}"
 
 
 def clean_str(val: Optional[str], fallback: str = "") -> str:
@@ -238,21 +234,13 @@ SOURCE_BADGES = {
     "mixcloud": "Mixcloud",
     "hearthis": "Hearthis.at",
     "yandex": "Яндекс Музыка",
-    "deezer": "Deezer → поиск",
-    "apple": "Apple Music → поиск",
-    "spotify": "Spotify → поиск",
-    "youtube": "YouTube → поиск",
-    "direct": "Прямой файл",
+    "deezer": "Deezer",
+    "apple": "Apple Music",
+    "spotify": "Spotify",
+    "youtube": "YouTube",
+    "direct": "MP3",
     "telegram": "Telegram",
     "link": "Ссылка",
-}
-
-SHORT_TAGS = {
-    "soundcloud": "SC",
-    "audius": "AU",
-    "bandcamp": "BC",
-    "archive": "IA",
-    "jamendo": "JM",
 }
 
 DIRECT_HTTP_SOURCES = {"audius", "archive", "jamendo", "direct"}
@@ -260,7 +248,7 @@ METADATA_REDIRECT_SOURCES = {"spotify", "youtube", "deezer", "apple"}
 
 
 # ---------------------------------------------------------------------------
-# Authoritative metadata enrichment (Genius + Deezer + iTunes)
+# Authoritative metadata enrichment (runs on backend/app, NOT blocking bot!)
 # ---------------------------------------------------------------------------
 
 def _extract_year(val: Optional[str | int]) -> str:
@@ -271,7 +259,7 @@ def _extract_year(val: Optional[str | int]) -> str:
 
 
 async def fetch_genius_metadata(query: str) -> dict:
-    headers = {"User-Agent": "Mozilla/5.0 (compatible; SoundWaveBot/2.0)"}
+    headers = {"User-Agent": "Mozilla/5.0 (compatible; SoundWaveApp/3.0)"}
     try:
         async with httpx.AsyncClient(timeout=8.0, headers=headers) as client:
             r = await client.get("https://genius.com/api/search/multi", params={"q": query})
@@ -354,28 +342,36 @@ async def fetch_itunes_metadata(query: str) -> dict:
     return {}
 
 
-async def enrich_metadata(artist: str, title: str, fallback_cover: str = "") -> dict:
-    query = f"{artist} {title}".strip() if artist and artist != "Неизвестный исполнитель" else title
+async def enrich_track_record(track_id: int) -> Optional[dict]:
+    """Enrich a stored track from Genius + Deezer + iTunes in parallel and persist."""
+    track = next((t for t in db_cache["tracks"] if t["id"] == track_id), None)
+    if not track:
+        return None
+    raw_artist = track.get("artist", "")
+    raw_title = track.get("title", "")
+    query = f"{raw_artist} {raw_title}".strip() if raw_artist and raw_artist != "Неизвестный исполнитель" else raw_title
     query = re.sub(r"\s*[\(\[](official|audio|video|lyric|lyrics|hd|hq|prod\..*?)[\)\]]", "", query, flags=re.I).strip()
     if not query:
-        return {"title": title, "artist": artist, "cover_url": fallback_cover, "album": "", "year": "", "genius_url": "", "meta_sources": []}
+        track["meta_enriched"] = True
+        return track
 
     genius, deezer, itunes = await asyncio.gather(
         fetch_genius_metadata(query),
         fetch_deezer_metadata(query),
         fetch_itunes_metadata(query),
     )
-
     used = [src["source"] for src in (genius, deezer, itunes) if src]
-    return {
-        "title": genius.get("title") or deezer.get("title") or itunes.get("title") or title,
-        "artist": genius.get("artist") or deezer.get("artist") or itunes.get("artist") or artist,
-        "album": deezer.get("album") or itunes.get("album") or "",
-        "year": genius.get("year") or itunes.get("year") or "",
-        "cover_url": deezer.get("cover_url") or itunes.get("cover_url") or genius.get("cover_url") or fallback_cover,
-        "genius_url": genius.get("genius_url") or "",
-        "meta_sources": used,
-    }
+
+    track["title"] = genius.get("title") or deezer.get("title") or itunes.get("title") or raw_title
+    track["artist"] = genius.get("artist") or deezer.get("artist") or itunes.get("artist") or raw_artist
+    track["album"] = deezer.get("album") or itunes.get("album") or track.get("album", "")
+    track["year"] = genius.get("year") or itunes.get("year") or track.get("year", "")
+    track["cover_url"] = deezer.get("cover_url") or itunes.get("cover_url") or genius.get("cover_url") or track.get("cover_url", "")
+    track["genius_url"] = genius.get("genius_url") or track.get("genius_url", "")
+    track["meta_source"] = ", ".join(used)
+    track["meta_enriched"] = True
+    await save_db()
+    return track
 
 
 # ---------------------------------------------------------------------------
@@ -398,10 +394,9 @@ async def resolve_spotify_query(url: str) -> tuple[str, str]:
 async def resolve_deezer_query(url: str) -> tuple[str, str]:
     m = re.search(r"/track/(\d+)", url)
     if not m:
-        raise ValueError("Поддерживаются прямые ссылки на треки Deezer (deezer.com/track/...).")
-    tid = m.group(1)
+        raise ValueError("Нужна ссылка на трек Deezer (deezer.com/track/...).")
     async with httpx.AsyncClient(timeout=10.0) as client:
-        r = await client.get(f"https://api.deezer.com/track/{tid}")
+        r = await client.get(f"https://api.deezer.com/track/{m.group(1)}")
         if r.status_code == 200:
             data = r.json()
             if data.get("title"):
@@ -416,9 +411,8 @@ async def resolve_apple_query(url: str) -> tuple[str, str]:
     m = re.search(r"[?&]i=(\d+)", url) or re.search(r"/(\d{6,})(?:\?|$)", url)
     if not m:
         raise ValueError("Не удалось определить ID трека в ссылке Apple Music.")
-    tid = m.group(1)
     async with httpx.AsyncClient(timeout=10.0) as client:
-        r = await client.get("https://itunes.apple.com/lookup", params={"id": tid})
+        r = await client.get("https://itunes.apple.com/lookup", params={"id": m.group(1)})
         if r.status_code == 200:
             items = r.json().get("results") or []
             if items:
@@ -446,10 +440,10 @@ def _extract_link_title_sync(url: str) -> tuple[str, str]:
 
 
 # ---------------------------------------------------------------------------
-# Multi-source NON-YouTube Search (SoundCloud + Audius + Bandcamp + Archive + Jamendo)
+# Fast Non-YouTube Multi-Source Search & Best-Match Ranking
 # ---------------------------------------------------------------------------
 
-def _search_soundcloud_sync(query: str, limit: int = 5) -> list[dict]:
+def _search_soundcloud_sync(query: str, limit: int = 6) -> list[dict]:
     opts = {
         "quiet": True,
         "no_warnings": True,
@@ -481,10 +475,10 @@ def _search_soundcloud_sync(query: str, limit: int = 5) -> list[dict]:
     return results
 
 
-async def _search_audius(query: str, limit: int = 4) -> list[dict]:
+async def _search_audius(query: str, limit: int = 5) -> list[dict]:
     results: list[dict] = []
     try:
-        async with httpx.AsyncClient(timeout=8.0) as client:
+        async with httpx.AsyncClient(timeout=6.0) as client:
             r = await client.get(
                 "https://api.audius.co/v1/tracks/search",
                 params={"query": query, "app_name": "soundwave"},
@@ -512,11 +506,10 @@ async def _search_audius(query: str, limit: int = 4) -> list[dict]:
 
 
 async def _search_bandcamp(query: str, limit: int = 3) -> list[dict]:
-    """Find public Bandcamp track URLs and let yt-dlp fetch the audio stream."""
     results: list[dict] = []
     try:
-        headers = {"User-Agent": "Mozilla/5.0 (compatible; SoundWaveBot/2.0)"}
-        async with httpx.AsyncClient(timeout=8.0, headers=headers, follow_redirects=True) as client:
+        headers = {"User-Agent": "Mozilla/5.0 (compatible; SoundWaveApp/3.0)"}
+        async with httpx.AsyncClient(timeout=6.0, headers=headers, follow_redirects=True) as client:
             r = await client.get(f"https://bandcamp.com/search?q={quote_plus(query)}&item_type=t")
             if r.status_code != 200:
                 return []
@@ -543,11 +536,10 @@ async def _search_bandcamp(query: str, limit: int = 3) -> list[dict]:
     return results
 
 
-async def _search_archive(query: str, limit: int = 3) -> list[dict]:
-    """Search Internet Archive free audio items with direct MP3 links."""
+async def _search_archive(query: str, limit: int = 2) -> list[dict]:
     results: list[dict] = []
     try:
-        async with httpx.AsyncClient(timeout=8.0) as client:
+        async with httpx.AsyncClient(timeout=6.0) as client:
             r = await client.get(
                 "https://archive.org/advancedsearch.php",
                 params={
@@ -564,7 +556,7 @@ async def _search_archive(query: str, limit: int = 3) -> list[dict]:
                 ident = doc.get("identifier")
                 if not ident:
                     continue
-                meta_r = await client.get(f"https://archive.org/metadata/{ident}/files", timeout=6.0)
+                meta_r = await client.get(f"https://archive.org/metadata/{ident}/files", timeout=5.0)
                 if meta_r.status_code != 200:
                     continue
                 files = meta_r.json().get("result") or []
@@ -589,17 +581,16 @@ async def _search_archive(query: str, limit: int = 3) -> list[dict]:
                 if len(results) >= limit:
                     break
     except Exception as exc:
-        log.warning("Internet Archive search failed: %s", exc)
+        log.warning("Archive search failed: %s", exc)
     return results
 
 
 async def _search_jamendo(query: str, limit: int = 3) -> list[dict]:
-    """Optional Jamendo CC catalog search (requires JAMENDO_CLIENT_ID env var)."""
     if not JAMENDO_CLIENT_ID:
         return []
     results: list[dict] = []
     try:
-        async with httpx.AsyncClient(timeout=8.0) as client:
+        async with httpx.AsyncClient(timeout=6.0) as client:
             r = await client.get(
                 "https://api.jamendo.com/v3.0/tracks/",
                 params={
@@ -629,32 +620,58 @@ async def _search_jamendo(query: str, limit: int = 3) -> list[dict]:
     return results
 
 
-async def search_all_sources(query: str, limit: int = 10) -> list[dict]:
-    """Parallel search across SoundCloud, Audius, Bandcamp, Internet Archive, and Jamendo — zero YouTube."""
+def score_candidate(item: dict, query: str) -> float:
+    q_tokens = set(WORD_RE.findall(query.lower()))
+    text = f"{item.get('artist', '')} {item.get('title', '')}".lower()
+    t_tokens = set(WORD_RE.findall(text))
+    overlap = len(q_tokens & t_tokens) / max(1, len(q_tokens))
+    score = overlap * 100.0
+
+    # Prefer full-length songs (60s–600s); penalize snippets/previews and long mixes
+    dur = int(item.get("duration") or 0)
+    if 60 <= dur <= 480:
+        score += 18.0
+    elif 480 < dur <= 720:
+        score += 5.0
+    elif 0 < dur < 45:
+        score -= 40.0
+    elif dur > 900:
+        score -= 30.0
+
+    # Slight source preference for reliable, high-quality direct streams
+    bonus = {"soundcloud": 8.0, "audius": 10.0, "bandcamp": 9.0, "jamendo": 6.0, "archive": 3.0}
+    score += bonus.get(item.get("source", ""), 0.0)
+
+    # Penalize obvious covers/karaoke/slowed/nightcore unless asked
+    q_low = query.lower()
+    for bad in ("karaoke", "instrumental", "slowed", "reverb", "nightcore", "8d", "remix", "cover", "live", "snippet", "preview"):
+        if bad in text and bad not in q_low:
+            score -= 18.0
+    return score
+
+
+async def find_best_candidates(query: str) -> list[dict]:
+    """Search all non-YouTube open sources in parallel and return ranked candidates."""
     pools = await asyncio.gather(
-        asyncio.to_thread(_search_soundcloud_sync, query, 5),
-        _search_audius(query, 4),
+        asyncio.to_thread(_search_soundcloud_sync, query, 6),
+        _search_audius(query, 5),
         _search_bandcamp(query, 3),
         _search_archive(query, 2),
         _search_jamendo(query, 3),
     )
-    merged: list[dict] = []
     seen = set()
-    max_len = max((len(p) for p in pools), default=0)
-    for i in range(max_len):
-        for pool in pools:
-            if i < len(pool):
-                item = pool[i]
-                if item["url"] not in seen:
-                    seen.add(item["url"])
-                    merged.append(item)
-            if len(merged) >= limit:
-                return merged
-    return merged[:limit]
+    all_items: list[dict] = []
+    for pool in pools:
+        for item in pool:
+            if item["url"] not in seen:
+                seen.add(item["url"])
+                all_items.append(item)
+    all_items.sort(key=lambda it: score_candidate(it, query), reverse=True)
+    return all_items
 
 
 # ---------------------------------------------------------------------------
-# Download helpers
+# Download helpers (highest available quality under 20 MB Telegram limit)
 # ---------------------------------------------------------------------------
 
 async def _download_direct_http(url: str, tmp_dir: str) -> dict:
@@ -663,16 +680,16 @@ async def _download_direct_http(url: str, tmp_dir: str) -> dict:
     async with httpx.AsyncClient(timeout=60.0, follow_redirects=True) as client:
         async with client.stream("GET", url) as r:
             if r.status_code != 200:
-                raise ValueError(f"Источник вернул HTTP {r.status_code}")
+                raise ValueError(f"HTTP {r.status_code}")
             ctype = (r.headers.get("content-type") or "audio/mpeg").split(";")[0].strip()
             with out_path.open("wb") as f:
                 async for chunk in r.aiter_bytes(chunk_size=65536):
                     total += len(chunk)
                     if total > MAX_TG_FILE_BYTES:
-                        raise ValueError("Файл больше 20 МБ (лимит Telegram Bot API)")
+                        raise ValueError("Файл больше 20 МБ")
                     f.write(chunk)
     if total == 0:
-        raise ValueError("Пустой аудиопоток")
+        raise ValueError("Пустой файл")
     return {
         "path": out_path,
         "size": total,
@@ -692,14 +709,14 @@ def _download_ytdlp_sync(target_url: str, tmp_dir: str) -> dict:
         "no_warnings": True,
         "noplaylist": True,
         "outtmpl": outtmpl,
-        "format": "bestaudio[filesize<19M]/bestaudio[ext=mp3]/bestaudio[ext=m4a]/bestaudio/best",
+        "format": "bestaudio[ext=flac][filesize<19M]/bestaudio[ext=m4a][filesize<19M]/bestaudio[ext=mp3][filesize<19M]/bestaudio[filesize<19M]/bestaudio/best",
         "max_filesize": MAX_TG_FILE_BYTES,
     }
     if has_ffmpeg:
         opts["postprocessors"] = [{
             "key": "FFmpegExtractAudio",
             "preferredcodec": "mp3",
-            "preferredquality": "192",
+            "preferredquality": "320",
         }]
 
     with yt_dlp.YoutubeDL(opts) as ydl:
@@ -711,7 +728,7 @@ def _download_ytdlp_sync(target_url: str, tmp_dir: str) -> dict:
 
     files = [f for f in Path(tmp_dir).iterdir() if f.is_file() and f.suffix.lower() not in (".part", ".ytdl")]
     if not files:
-        raise ValueError("Аудиофайл не скачался (возможно, больше 20 МБ или недоступен)")
+        raise ValueError("Аудиофайл не скачался (возможно, больше 20 МБ)")
     audio_path = max(files, key=lambda p: p.stat().st_size)
 
     raw_title = clean_str(info.get("track") or info.get("title"), "Без названия")
@@ -740,282 +757,23 @@ def _download_ytdlp_sync(target_url: str, tmp_dir: str) -> dict:
 
 
 # ---------------------------------------------------------------------------
-# DeezerMusicBot-style Catalog Browse (Albums & Artists via Deezer public API)
+# Ultra-clean Telegram Bot (DeezerMusicBot style: type → get audio instantly)
 # ---------------------------------------------------------------------------
 
-async def deezer_search_albums(query: str, limit: int = 5) -> list[dict]:
-    try:
-        async with httpx.AsyncClient(timeout=8.0) as client:
-            r = await client.get("https://api.deezer.com/search/album", params={"q": query, "limit": limit})
-            if r.status_code != 200:
-                return []
-            return [
-                {
-                    "id": a["id"],
-                    "title": clean_str(a.get("title")),
-                    "artist": clean_str((a.get("artist") or {}).get("name")),
-                    "nb_tracks": a.get("nb_tracks", 0),
-                }
-                for a in (r.json().get("data") or [])
-                if a.get("id")
-            ]
-    except Exception:
-        return []
-
-
-async def deezer_album_tracks(album_id: int) -> tuple[str, list[dict]]:
-    try:
-        async with httpx.AsyncClient(timeout=8.0) as client:
-            r = await client.get(f"https://api.deezer.com/album/{album_id}")
-            if r.status_code != 200:
-                return "Альбом", []
-            data = r.json()
-            album_name = clean_str(data.get("title"), "Альбом")
-            cover = clean_str(data.get("cover_xl") or data.get("cover_big"))
-            year = _extract_year(data.get("release_date"))
-            tracks = []
-            for t in ((data.get("tracks") or {}).get("data") or [])[:15]:
-                tracks.append({
-                    "title": clean_str(t.get("title")),
-                    "artist": clean_str((t.get("artist") or {}).get("name")),
-                    "duration": int(t.get("duration") or 0),
-                    "album": album_name,
-                    "year": year,
-                    "cover_url": cover,
-                })
-            return album_name, tracks
-    except Exception:
-        return "Альбом", []
-
-
-async def deezer_search_artists(query: str, limit: int = 5) -> list[dict]:
-    try:
-        async with httpx.AsyncClient(timeout=8.0) as client:
-            r = await client.get("https://api.deezer.com/search/artist", params={"q": query, "limit": limit})
-            if r.status_code != 200:
-                return []
-            return [
-                {
-                    "id": a["id"],
-                    "name": clean_str(a.get("name")),
-                    "nb_fan": a.get("nb_fan", 0),
-                }
-                for a in (r.json().get("data") or [])
-                if a.get("id")
-            ]
-    except Exception:
-        return []
-
-
-async def deezer_artist_top(artist_id: int) -> tuple[str, list[dict]]:
-    try:
-        async with httpx.AsyncClient(timeout=8.0) as client:
-            info_r, top_r = await asyncio.gather(
-                client.get(f"https://api.deezer.com/artist/{artist_id}"),
-                client.get(f"https://api.deezer.com/artist/{artist_id}/top", params={"limit": 8}),
-            )
-            name = clean_str(info_r.json().get("name"), "Исполнитель") if info_r.status_code == 200 else "Исполнитель"
-            tracks = []
-            if top_r.status_code == 200:
-                for t in top_r.json().get("data") or []:
-                    album = t.get("album") or {}
-                    tracks.append({
-                        "title": clean_str(t.get("title")),
-                        "artist": clean_str((t.get("artist") or {}).get("name") or name),
-                        "duration": int(t.get("duration") or 0),
-                        "album": clean_str(album.get("title")),
-                        "year": "",
-                        "cover_url": clean_str(album.get("cover_xl") or album.get("cover_big")),
-                    })
-            return name, tracks
-    except Exception:
-        return "Исполнитель", []
-
-
-# ---------------------------------------------------------------------------
-# Telegram Bot UI helpers
-# ---------------------------------------------------------------------------
-
-def main_menu_kb() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [
-            InlineKeyboardButton(text="🔍 Поиск трека", callback_data="menu:search"),
-            InlineKeyboardButton(text="💿 Альбомы", callback_data="menu:album"),
-        ],
-        [
-            InlineKeyboardButton(text="🎤 Артисты", callback_data="menu:artist"),
-            InlineKeyboardButton(text="🎵 Мои треки", callback_data="tracks:0"),
-        ],
-        [
-            InlineKeyboardButton(text="📂 Плейлисты", callback_data="pls:0"),
-            InlineKeyboardButton(text="❤️ Любимые", callback_data="liked:0"),
-        ],
-        [
-            InlineKeyboardButton(text="📖 Источники и помощь", callback_data="menu:help"),
-        ],
-    ])
-
-
-def track_card_kb(track: dict) -> InlineKeyboardMarkup:
-    liked = bool(track.get("liked", False))
+def track_kb(track: dict, has_retry: bool = False) -> InlineKeyboardMarkup:
     tid = track["id"]
-    rows = [
-        [
-            InlineKeyboardButton(
-                text="💚 В любимых" if liked else "🤍 В любимые",
-                callback_data=f"trk:like:{tid}",
-            ),
-            InlineKeyboardButton(text="🗑 Удалить", callback_data=f"trk:del:{tid}"),
-        ],
+    liked = bool(track.get("liked", False))
+    row1 = [
+        InlineKeyboardButton(text="💚" if liked else "🤍", callback_data=f"trk:like:{tid}"),
+        InlineKeyboardButton(text="🗑", callback_data=f"trk:del:{tid}"),
     ]
-    if track.get("genius_url"):
-        rows.append([InlineKeyboardButton(text="📝 Текст и инфо на Genius", url=track["genius_url"])])
-    rows.append([
-        InlineKeyboardButton(text="🎵 Все треки", callback_data="tracks:0"),
-        InlineKeyboardButton(text="🏠 Меню", callback_data="menu:home"),
-    ])
-    return InlineKeyboardMarkup(inline_keyboard=rows)
+    if has_retry:
+        row1.append(InlineKeyboardButton(text="🔁 Другой", callback_data=f"trk:retry:{tid}"))
+    return InlineKeyboardMarkup(inline_keyboard=[row1])
 
-
-def search_results_kb(results: list[dict], active_filter: str = "all") -> InlineKeyboardMarkup:
-    present = {r["source"] for r in results}
-    filter_row = [InlineKeyboardButton(text="✓ Все" if active_filter == "all" else "Все", callback_data="flt:all")]
-    for src, tag in (("soundcloud", "SC"), ("audius", "AU"), ("bandcamp", "BC"), ("archive", "IA"), ("jamendo", "JM")):
-        if src in present:
-            label = f"✓ {tag}" if active_filter == src else tag
-            filter_row.append(InlineKeyboardButton(text=label, callback_data=f"flt:{src}"))
-
-    rows = [filter_row] if len(filter_row) > 2 else []
-    shown = 0
-    for idx, item in enumerate(results):
-        if active_filter != "all" and item["source"] != active_filter:
-            continue
-        dur = fmt_duration(item.get("duration"))
-        tag = SHORT_TAGS.get(item.get("source"), "??")
-        label = f"⬇️ [{tag}] {item['title'][:28]} · {dur}"
-        rows.append([InlineKeyboardButton(text=label, callback_data=f"dl:{idx}")])
-        shown += 1
-        if shown >= 6:
-            break
-    rows.append([
-        InlineKeyboardButton(text="🏠 Меню", callback_data="menu:home"),
-        InlineKeyboardButton(text="✖ Закрыть", callback_data="close"),
-    ])
-    return InlineKeyboardMarkup(inline_keyboard=rows)
-
-
-def user_tracks_page_kb(user_tracks: list[dict], page: int, prefix: str = "tracks") -> InlineKeyboardMarkup:
-    total = len(user_tracks)
-    start = page * TRACKS_PER_PAGE
-    chunk = user_tracks[start : start + TRACKS_PER_PAGE]
-    rows = []
-    for t in chunk:
-        heart = "💚 " if t.get("liked") else ""
-        dur = fmt_duration(t.get("duration"))
-        rows.append([InlineKeyboardButton(
-            text=f"{heart}{t['artist'][:18]} — {t['title'][:22]} ({dur})",
-            callback_data=f"trk:show:{t['id']}",
-        )])
-
-    nav = []
-    if page > 0:
-        nav.append(InlineKeyboardButton(text="◀️", callback_data=f"{prefix}:{page - 1}"))
-    pages = max(1, (total + TRACKS_PER_PAGE - 1) // TRACKS_PER_PAGE)
-    nav.append(InlineKeyboardButton(text=f"{page + 1}/{pages}", callback_data="noop"))
-    if start + TRACKS_PER_PAGE < total:
-        nav.append(InlineKeyboardButton(text="▶️", callback_data=f"{prefix}:{page + 1}"))
-    if nav:
-        rows.append(nav)
-    rows.append([InlineKeyboardButton(text="🏠 Меню", callback_data="menu:home")])
-    return InlineKeyboardMarkup(inline_keyboard=rows)
-
-
-def welcome_text(user: Optional[dict]) -> str:
-    if user:
-        t_count = sum(1 for t in db_cache["tracks"] if t["user_id"] == user["id"])
-        p_count = sum(1 for p in db_cache["playlists"] if p["user_id"] == user["id"])
-        return (
-            f"🎛 <b>{esc(APP_NAME)}</b>\n"
-            f"Привет, <b>@{esc(user['username'])}</b>! Аккаунт подключён.\n\n"
-            f"📊 В медиатеке: <b>{t_count}</b> треков · <b>{p_count}</b> плейлистов\n\n"
-            f"<b>Как искать (без YouTube):</b>\n"
-            f"• <b>Название песни</b> — SoundCloud, Audius, Bandcamp, Archive\n"
-            f"• <code>/album &lt;название&gt;</code> — треклист альбома\n"
-            f"• <code>/artist &lt;имя&gt;</code> — топ треков артиста\n"
-            f"• <b>Ссылки</b> — SoundCloud, Bandcamp, Яндекс, Spotify, Deezer, Apple Music, Audiomack, Mixcloud, Hearthis, Archive\n"
-            f"• <b>Inline-режим</b> — <code>@бот название</code> в любом чате\n\n"
-            f"📚 Метаданные: <b>Genius</b>, <b>Deezer</b> и <b>iTunes</b>."
-        )
-    return (
-        f"🎛 <b>{esc(APP_NAME)}</b>\n\n"
-        f"Твоя личная медиатека прямо в Telegram.\n"
-        f"Создай аккаунт в веб-приложении, нажми <b>«Загрузить»</b> и запусти бота по ссылке привязки."
-    )
-
-
-def help_text() -> str:
-    jamendo_note = " (подключён)" if JAMENDO_CLIENT_ID else " (нужен JAMENDO_CLIENT_ID)"
-    return (
-        f"📖 <b>Источники и команды — «{esc(APP_NAME)}»</b>\n\n"
-        f"<b>🔍 Поиск аудио (без YouTube)</b>\n"
-        f"• <b>[SC] SoundCloud</b>\n"
-        f"• <b>[AU] Audius</b> (прямой MP3)\n"
-        f"• <b>[BC] Bandcamp</b>\n"
-        f"• <b>[IA] Internet Archive</b>\n"
-        f"• <b>[JM] Jamendo</b>{jamendo_note}\n\n"
-        f"<b>🔗 Поддерживаемые ссылки</b>\n"
-        f"• Прямая загрузка: SoundCloud, Bandcamp, Яндекс Музыка, Audius, Audiomack, Mixcloud, Hearthis.at, Internet Archive, прямые MP3/M4A/FLAC\n"
-        f"• Умный поиск по метаданным: Spotify, Deezer, Apple Music, YouTube → качаем из открытых источников выше\n\n"
-        f"<b>📚 Метаданные</b>\n"
-        f"Genius (название, артист, год, текст), Deezer (альбом, обложка), iTunes.\n\n"
-        f"<b>⚡️ Команды</b>\n"
-        f"/start — меню\n"
-        f"/search &lt;трек&gt; — поиск с фильтром по источникам\n"
-        f"/album &lt;альбом&gt; — поиск альбома и загрузка треков\n"
-        f"/artist &lt;артист&gt; — топ треков исполнителя\n"
-        f"/tracks — моя медиатека\n"
-        f"/playlists — плейлисты\n"
-        f"/help — эта справка"
-    )
-
-
-def format_track_added(track: dict) -> str:
-    badge = SOURCE_BADGES.get(track.get("source", "telegram"), "Трек")
-    dur = fmt_duration(track.get("duration"))
-    meta_parts = []
-    if track.get("album"):
-        meta_parts.append(f"💿 {esc(track['album'])}")
-    if track.get("year"):
-        meta_parts.append(f"📅 {esc(track['year'])}")
-    meta_line = ("  ·  ".join(meta_parts) + "\n") if meta_parts else ""
-    meta_src = f" · мета: {esc(track['meta_source'])}" if track.get("meta_source") else ""
-    return (
-        f"✅ <b>Добавлено в медиатеку</b>\n\n"
-        f"🎵 <b>{esc(track['title'])}</b>\n"
-        f"👤 {esc(track['artist'])}\n"
-        f"{meta_line}"
-        f"⏱ {dur}  ·  {esc(badge)}{meta_src}"
-    )
-
-
-# ---------------------------------------------------------------------------
-# Bot instance & handlers
-# ---------------------------------------------------------------------------
 
 bot: Optional[Bot] = Bot(token=BOT_TOKEN) if BOT_TOKEN else None
 dp = Dispatcher()
-
-
-async def ensure_linked(event: types.Message | types.CallbackQuery) -> Optional[dict]:
-    user = get_user_by_tg(event.from_user.id)
-    if not user:
-        msg = "❌ Сначала привяжи аккаунт через веб-приложение (кнопка «Загрузить»)."
-        if isinstance(event, types.CallbackQuery):
-            await event.answer("Сначала привяжи аккаунт на сайте", show_alert=True)
-        else:
-            await event.answer(msg)
-        return None
-    return user
 
 
 async def save_track_entry(
@@ -1028,10 +786,6 @@ async def save_track_entry(
     duration: int,
     cover_url: str,
     source: str,
-    album: str = "",
-    year: str = "",
-    genius_url: str = "",
-    meta_source: str = "",
 ) -> dict:
     new_id = max((t["id"] for t in db_cache["tracks"]), default=0) + 1
     track = {
@@ -1039,14 +793,15 @@ async def save_track_entry(
         "user_id": user["id"],
         "title": title,
         "artist": artist,
-        "album": album,
-        "year": year,
+        "album": "",
+        "year": "",
         "file_id": file_id,
         "mime_type": mime_type,
         "duration": duration,
         "cover_url": cover_url,
-        "genius_url": genius_url,
-        "meta_source": meta_source,
+        "genius_url": "",
+        "meta_source": "",
+        "meta_enriched": False,
         "source": source,
         "liked": False,
     }
@@ -1055,195 +810,104 @@ async def save_track_entry(
     return track
 
 
-async def process_link_download(
-    chat_id: int,
-    status_msg: types.Message,
+async def deliver_from_candidates(
+    msg_chat_id: int,
     user: dict,
-    url: str,
+    candidates: list[dict],
+    tried: set[str],
+    status_msg: Optional[types.Message] = None,
     preset_title: str = "",
     preset_artist: str = "",
     preset_cover: str = "",
-    preset_album: str = "",
-    preset_year: str = "",
-    preset_duration: int = 0,
-    source_override: str = "",
 ):
-    source = source_override or detect_source(url)
-    target_url = url
-    fallback_cover = preset_cover
+    """Download the best candidate that succeeds and immediately send audio + add to app."""
+    last_err = None
+    for cand in candidates:
+        if cand["url"] in tried:
+            continue
+        tried.add(cand["url"])
+        source = cand["source"]
+        try:
+            with tempfile.TemporaryDirectory(prefix="sw_dl_") as tmp_dir:
+                if source in DIRECT_HTTP_SOURCES:
+                    data = await _download_direct_http(cand["url"], tmp_dir)
+                else:
+                    data = await asyncio.to_thread(_download_ytdlp_sync, cand["url"], tmp_dir)
 
-    try:
-        if source in METADATA_REDIRECT_SOURCES:
-            label = SOURCE_BADGES.get(source, source).split(" →")[0]
-            await status_msg.edit_text(
-                f"🔎 <b>{esc(label)}</b> · получаю название, ищу аудио в открытых источниках...",
-                parse_mode="HTML",
-            )
-            if source == "spotify":
-                query, thumb = await resolve_spotify_query(url)
-            elif source == "deezer":
-                query, thumb = await resolve_deezer_query(url)
-            elif source == "apple":
-                query, thumb = await resolve_apple_query(url)
-            else:
-                query, thumb = await asyncio.to_thread(_extract_link_title_sync, url)
+                if data["size"] > MAX_TG_FILE_BYTES:
+                    last_err = "Файл больше 20 МБ"
+                    continue
 
-            if not query:
-                raise ValueError("Не удалось распознать название трека.")
-            if thumb and not fallback_cover:
-                fallback_cover = thumb
-            matches = await search_all_sources(query, limit=3)
-            if not matches:
-                raise ValueError(f"Не удалось найти «{query}» ни в одном открытом источнике.")
-            picked = matches[0]
-            target_url = picked["url"]
-            source = picked["source"]
-            if not preset_title:
-                preset_title = picked["title"]
-            if not preset_artist:
-                preset_artist = picked["artist"]
-            if not preset_duration:
-                preset_duration = picked.get("duration", 0)
-            if not fallback_cover:
-                fallback_cover = picked.get("thumbnail", "")
+                title = preset_title or cand.get("title") or data["title"] or "Без названия"
+                artist = preset_artist or cand.get("artist") or data["artist"] or "Неизвестный исполнитель"
+                duration = int(cand.get("duration") or data["duration"] or 0)
+                cover = preset_cover or cand.get("thumbnail") or data["thumbnail"]
 
-        label = SOURCE_BADGES.get(source, "Ссылка")
-        await status_msg.edit_text(f"⬇️ <b>{esc(label)}</b> · скачиваю аудио...", parse_mode="HTML")
-
-        with tempfile.TemporaryDirectory(prefix="sw_dl_") as tmp_dir:
-            if source in DIRECT_HTTP_SOURCES:
-                data = await _download_direct_http(target_url, tmp_dir)
-            else:
-                data = await asyncio.to_thread(_download_ytdlp_sync, target_url, tmp_dir)
-
-            if data["size"] > MAX_TG_FILE_BYTES:
-                await status_msg.edit_text(
-                    "⚠️ Файл больше <b>20 МБ</b> — Telegram Bot API не позволяет стримить такие файлы.",
+                sent = await bot.send_audio(
+                    chat_id=msg_chat_id,
+                    audio=FSInputFile(str(data["path"])),
+                    title=title,
+                    performer=artist,
+                    duration=duration or None,
+                    caption=f"Добавлено в <b>{esc(APP_NAME)}</b>",
                     parse_mode="HTML",
                 )
+                media = sent.audio or sent.document
+                track = await save_track_entry(
+                    user,
+                    title=title,
+                    artist=artist,
+                    file_id=media.file_id,
+                    mime_type=data["mime_type"],
+                    duration=duration or getattr(media, "duration", 0) or 0,
+                    cover_url=cover,
+                    source=source,
+                )
+
+                # Kick off background metadata enrichment (Genius/Deezer/iTunes) so the app has it right away
+                asyncio.create_task(enrich_track_record(track["id"]))
+
+                remaining = any(c["url"] not in tried for c in candidates)
+                if remaining:
+                    retry_cache[track["id"]] = (
+                        time.time() + RETRY_CACHE_TTL,
+                        {"candidates": candidates, "tried": tried, "chat_id": msg_chat_id},
+                    )
+                await bot.edit_message_reply_markup(
+                    chat_id=msg_chat_id,
+                    message_id=sent.message_id,
+                    reply_markup=track_kb(track, has_retry=remaining),
+                )
+                if status_msg:
+                    try:
+                        await status_msg.delete()
+                    except Exception:
+                        pass
                 return
+        except Exception as exc:
+            last_err = str(exc)
+            log.warning("Candidate failed (%s): %s", cand["url"], exc)
+            continue
 
-            raw_title = preset_title or data["title"] or "Без названия"
-            raw_artist = preset_artist or data["artist"] or "Неизвестный исполнитель"
-            raw_duration = preset_duration or data["duration"] or 0
-
-            await status_msg.edit_text("📚 Обогащаю метаданные (<b>Genius</b> / <b>Deezer</b> / <b>iTunes</b>)...", parse_mode="HTML")
-            meta = await enrich_metadata(raw_artist, raw_title, fallback_cover=fallback_cover or data["thumbnail"])
-
-            await status_msg.edit_text("📤 <b>Загружаю в медиатеку...</b>", parse_mode="HTML")
-            sent = await bot.send_audio(
-                chat_id=chat_id,
-                audio=FSInputFile(str(data["path"])),
-                title=meta["title"],
-                performer=meta["artist"],
-                duration=raw_duration or None,
-                disable_notification=True,
-            )
-            media = sent.audio or sent.document
-            track = await save_track_entry(
-                user,
-                title=meta["title"],
-                artist=meta["artist"],
-                album=preset_album or meta["album"],
-                year=preset_year or meta["year"],
-                genius_url=meta["genius_url"],
-                meta_source=", ".join(meta["meta_sources"]),
-                file_id=media.file_id,
-                mime_type=data["mime_type"],
-                duration=raw_duration or getattr(media, "duration", 0) or 0,
-                cover_url=meta["cover_url"],
-                source=source,
-            )
-            await status_msg.edit_text(
-                format_track_added(track),
-                parse_mode="HTML",
-                reply_markup=track_card_kb(track),
-            )
-    except Exception as exc:
-        log.warning("Download failed for %s: %s", url, exc)
-        await status_msg.edit_text(
-            f"❌ <b>Не удалось загрузить трек</b>\n<code>{esc(str(exc)[:280])}</code>\n\n"
-            f"Попробуй выбрать другой источник из результатов поиска.",
-            parse_mode="HTML",
-            reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-                [InlineKeyboardButton(text="🏠 Меню", callback_data="menu:home")]
-            ]),
-        )
+    text = f"😕 Не удалось загрузить трек."
+    if last_err:
+        text += f"\n<code>{esc(last_err[:200])}</code>"
+    if status_msg:
+        await status_msg.edit_text(text, parse_mode="HTML")
+    else:
+        await bot.send_message(msg_chat_id, text, parse_mode="HTML")
 
 
-def render_search_message(query: str, results: list[dict], meta: dict, active_filter: str = "all") -> str:
-    lines = []
-    if meta.get("meta_sources"):
-        extra = f" ({esc(meta['album'])}" + (f", {esc(meta['year'])}" if meta.get("year") else "") + ")" if meta.get("album") else ""
-        lines.append(
-            f"📚 <b>{esc(meta['artist'])} — {esc(meta['title'])}</b>{extra}\n"
-            f"<i>Мета: {esc(', '.join(meta['meta_sources']))}</i>\n"
-        )
-    filtered = [r for r in results if active_filter == "all" or r["source"] == active_filter]
-    flt_label = f" · {SOURCE_BADGES.get(active_filter, active_filter)}" if active_filter != "all" else ""
-    lines.append(f"🎧 <b>Источники (без YouTube){flt_label}:</b>\n")
-    for i, r in enumerate(filtered[:6], 1):
-        src_name = SOURCE_BADGES.get(r["source"], r["source"])
-        lines.append(
-            f"<b>{i}.</b> {esc(r['title'])}\n"
-            f"    <i>{esc(r['artist'])} · {fmt_duration(r['duration'])} · {esc(src_name)}</i>"
-        )
-    lines.append("\nНажми на трек — скачаю и добавлю в приложение.")
-    return "\n".join(lines)
-
-
-async def run_search(msg: types.Message, user: dict, query: str):
-    query = query.strip()
-    if len(query) < 2:
-        await msg.answer("✏️ Напиши хотя бы 2 символа для поиска.")
-        return
-    status = await msg.answer(
-        f"🔍 Ищу <b>«{esc(query)}»</b> по SoundCloud, Audius, Bandcamp, Archive...",
-        parse_mode="HTML",
-    )
-    results, meta = await asyncio.gather(
-        search_all_sources(query, limit=12),
-        enrich_metadata("", query),
-    )
-    if not results:
-        await status.edit_text(
-            f"😕 По запросу <b>«{esc(query)}»</b> ничего не нашлось в открытых источниках.",
-            parse_mode="HTML",
-            reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-                [InlineKeyboardButton(text="🏠 Меню", callback_data="menu:home")]
-            ]),
-        )
-        return
-
-    search_cache[user["tg_id"]] = (
-        time.time() + SEARCH_CACHE_TTL,
-        {"query": query, "results": results, "meta": meta},
-    )
-    await status.edit_text(
-        render_search_message(query, results, meta, "all"),
-        parse_mode="HTML",
-        reply_markup=search_results_kb(results, "all"),
-    )
-
-
-@dp.inline_query()
-async def inline_search(iq: types.InlineQuery):
-    q = (iq.query or "").strip()
-    if len(q) < 2:
-        await iq.answer([], cache_time=5)
-        return
-    results = await search_all_sources(q, limit=6)
-    items = []
-    for idx, r in enumerate(results):
-        src_name = SOURCE_BADGES.get(r["source"], r["source"])
-        items.append(InlineQueryResultArticle(
-            id=f"sw_{idx}_{secrets.token_hex(3)}",
-            title=r["title"],
-            description=f"{r['artist']} · {fmt_duration(r['duration'])} · {src_name}",
-            input_message_content=InputTextMessageContent(message_text=r["url"]),
-            thumbnail_url=r["thumbnail"] or None,
-        ))
-    await iq.answer(items, cache_time=30, is_personal=False)
+async def ensure_linked(event: types.Message | types.CallbackQuery) -> Optional[dict]:
+    user = get_user_by_tg(event.from_user.id)
+    if not user:
+        text = "Сначала привяжи аккаунт через веб-приложение (кнопка «Загрузить»)."
+        if isinstance(event, types.CallbackQuery):
+            await event.answer(text, show_alert=True)
+        else:
+            await event.answer(text)
+        return None
+    return user
 
 
 @dp.message(Command("start"))
@@ -1256,23 +920,30 @@ async def cmd_start(msg: types.Message):
             user["tg_id"] = msg.from_user.id
             await save_db()
             await msg.answer(
-                f"✅ Аккаунт <b>@{esc(user['username'])}</b> успешно привязан!\n\n" + welcome_text(user),
+                f"✅ Аккаунт <b>@{esc(user['username'])}</b> привязан.\n"
+                f"Просто напиши название трека — сразу скину файл и добавлю в <b>{esc(APP_NAME)}</b>.",
                 parse_mode="HTML",
-                reply_markup=main_menu_kb(),
             )
             return
     user = get_user_by_tg(msg.from_user.id)
-    await msg.answer(welcome_text(user), parse_mode="HTML", reply_markup=main_menu_kb())
+    if user:
+        await msg.answer(
+            f"Просто напиши название трека или скинь ссылку — сразу пришлю аудио и добавлю в <b>{esc(APP_NAME)}</b>.",
+            parse_mode="HTML",
+        )
+    else:
+        await msg.answer(f"Открой <b>{esc(APP_NAME)}</b> и нажми «Загрузить», чтобы привязать аккаунт.", parse_mode="HTML")
 
 
 @dp.message(Command("help"))
 async def cmd_help(msg: types.Message):
     await msg.answer(
-        help_text(),
+        f"<b>{esc(APP_NAME)}</b>\n\n"
+        f"• Напиши название песни — моментально найду и пришлю лучший файл\n"
+        f"• Можно скинуть ссылку (SoundCloud, Bandcamp, Яндекс, Spotify, Deezer, Apple Music, Audius, Archive)\n"
+        f"• Можно отправить готовый аудиофайл (до 20 МБ)\n\n"
+        f"Все треки автоматически добавляются в веб-приложение с метаданными из Genius, Deezer и iTunes.",
         parse_mode="HTML",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text="🏠 Меню", callback_data="menu:home")]
-        ]),
     )
 
 
@@ -1283,82 +954,9 @@ async def cmd_search(msg: types.Message):
         return
     parts = (msg.text or "").split(maxsplit=1)
     if len(parts) < 2:
-        await msg.answer("🔍 Напиши запрос, например: <code>/search Daft Punk Instant Crush</code>", parse_mode="HTML")
+        await msg.answer("Напиши название трека, например: <code>/search Daft Punk Instant Crush</code>", parse_mode="HTML")
         return
-    await run_search(msg, user, parts[1])
-
-
-@dp.message(Command("album"))
-async def cmd_album(msg: types.Message):
-    user = await ensure_linked(msg)
-    if not user:
-        return
-    parts = (msg.text or "").split(maxsplit=1)
-    if len(parts) < 2:
-        await msg.answer("💿 Пример: <code>/album Random Access Memories</code>", parse_mode="HTML")
-        return
-    albums = await deezer_search_albums(parts[1].strip(), limit=6)
-    if not albums:
-        await msg.answer("😕 Альбомы не найдены.")
-        return
-    rows = [
-        [InlineKeyboardButton(text=f"💿 {a['artist'][:18]} — {a['title'][:24]} ({a['nb_tracks']})", callback_data=f"alb:{a['id']}")]
-        for a in albums
-    ]
-    rows.append([InlineKeyboardButton(text="🏠 Меню", callback_data="menu:home")])
-    await msg.answer("💿 <b>Найденные альбомы:</b>", parse_mode="HTML", reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
-
-
-@dp.message(Command("artist"))
-async def cmd_artist(msg: types.Message):
-    user = await ensure_linked(msg)
-    if not user:
-        return
-    parts = (msg.text or "").split(maxsplit=1)
-    if len(parts) < 2:
-        await msg.answer("🎤 Пример: <code>/artist Stromae</code>", parse_mode="HTML")
-        return
-    artists = await deezer_search_artists(parts[1].strip(), limit=6)
-    if not artists:
-        await msg.answer("😕 Исполнители не найдены.")
-        return
-    rows = [
-        [InlineKeyboardButton(text=f"🎤 {a['name'][:36]}", callback_data=f"art:{a['id']}")]
-        for a in artists
-    ]
-    rows.append([InlineKeyboardButton(text="🏠 Меню", callback_data="menu:home")])
-    await msg.answer("🎤 <b>Найденные исполнители:</b>", parse_mode="HTML", reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
-
-
-@dp.message(Command("tracks"))
-async def cmd_tracks(msg: types.Message):
-    user = await ensure_linked(msg)
-    if not user:
-        return
-    rows = sorted((t for t in db_cache["tracks"] if t["user_id"] == user["id"]), key=lambda x: x["id"], reverse=True)
-    if not rows:
-        await msg.answer("🎵 Твоя медиатека пока пуста. Отправь название песни или ссылку!", reply_markup=main_menu_kb())
-        return
-    await msg.answer(
-        f"🎵 <b>Мои треки ({len(rows)}):</b>",
-        parse_mode="HTML",
-        reply_markup=user_tracks_page_kb(rows, 0, "tracks"),
-    )
-
-
-@dp.message(Command("playlists"))
-async def cmd_playlists(msg: types.Message):
-    user = await ensure_linked(msg)
-    if not user:
-        return
-    pls = [p for p in db_cache["playlists"] if p["user_id"] == user["id"]]
-    if not pls:
-        await msg.answer("📂 Плейлистов пока нет. Создай их в веб-приложении!", reply_markup=main_menu_kb())
-        return
-    lines = ["📂 <b>Твои плейлисты:</b>\n"]
-    for p in pls:
-        lines.append(f"• <b>{esc(p['name'])}</b> — {len(p.get('track_ids', []))} треков")
-    await msg.answer("\n".join(lines), parse_mode="HTML", reply_markup=main_menu_kb())
+    await instant_search_and_send(msg, user, parts[1].strip())
 
 
 @dp.message(F.audio | F.document)
@@ -1370,11 +968,9 @@ async def handle_audio(msg: types.Message):
     mime = media.mime_type or "audio/mpeg"
     fname = (media.file_name or "").lower()
     if not (mime.startswith("audio/") or fname.endswith((".flac", ".wav", ".mp3", ".m4a", ".ogg", ".opus"))):
-        await msg.answer("⚠️ Это не аудиофайл. Пришли MP3, M4A, FLAC, WAV или OGG.")
         return
-
     if media.file_size and media.file_size > MAX_TG_FILE_BYTES:
-        await msg.answer("⚠️ Файл больше 20 МБ — Telegram Bot API не отдаст его по ссылке для стриминга.")
+        await msg.answer("⚠️ Файл больше 20 МБ (лимит Telegram Bot API).")
         return
 
     if fname.endswith(".flac"):
@@ -1390,27 +986,38 @@ async def handle_audio(msg: types.Message):
     raw_artist = getattr(media, "performer", None) or ""
     artist, title = split_artist_title(raw_title, raw_artist)
     duration = getattr(media, "duration", 0) or 0
-    meta = await enrich_metadata(artist, title)
 
     track = await save_track_entry(
         user,
-        title=meta["title"],
-        artist=meta["artist"],
-        album=meta["album"],
-        year=meta["year"],
-        genius_url=meta["genius_url"],
-        meta_source=", ".join(meta["meta_sources"]),
+        title=title,
+        artist=artist,
         file_id=media.file_id,
         mime_type=mime,
         duration=duration,
-        cover_url=meta["cover_url"],
+        cover_url="",
         source="telegram",
     )
+    asyncio.create_task(enrich_track_record(track["id"]))
     await msg.answer(
-        format_track_added(track),
+        f"✅ <b>{esc(artist)} — {esc(title)}</b> добавлено в {esc(APP_NAME)}",
         parse_mode="HTML",
-        reply_markup=track_card_kb(track),
+        reply_markup=track_kb(track),
     )
+
+
+async def instant_search_and_send(msg: types.Message, user: dict, query: str):
+    if len(query) < 2:
+        return
+    status = await msg.answer(f"🔎 Ищу <b>{esc(query)}</b>...", parse_mode="HTML")
+    try:
+        await bot.send_chat_action(msg.chat.id, "upload_audio")
+    except Exception:
+        pass
+    candidates = await find_best_candidates(query)
+    if not candidates:
+        await status.edit_text(f"😕 Ничего не нашёл по запросу <b>{esc(query)}</b>.", parse_mode="HTML")
+        return
+    await deliver_from_candidates(msg.chat.id, user, candidates, set(), status_msg=status)
 
 
 @dp.message(F.text & ~F.text.startswith("/"))
@@ -1423,234 +1030,35 @@ async def handle_text_or_link(msg: types.Message):
     if match:
         url = match.group(0).rstrip(").,;!?")
         src = detect_source(url)
-        label = SOURCE_BADGES.get(src, "Ссылка")
-        status = await msg.answer(f"⏳ <b>{esc(label)}</b> · разбираю ссылку...", parse_mode="HTML")
-        await process_link_download(msg.chat.id, status, user, url, source_override=src)
+        status = await msg.answer("⏳ Загружаю...", parse_mode="HTML")
+        try:
+            if src in METADATA_REDIRECT_SOURCES:
+                if src == "spotify":
+                    query, thumb = await resolve_spotify_query(url)
+                elif src == "deezer":
+                    query, thumb = await resolve_deezer_query(url)
+                elif src == "apple":
+                    query, thumb = await resolve_apple_query(url)
+                else:
+                    query, thumb = await asyncio.to_thread(_extract_link_title_sync, url)
+                candidates = await find_best_candidates(query)
+                if not candidates:
+                    await status.edit_text(f"😕 Не нашёл «{esc(query)}».", parse_mode="HTML")
+                    return
+                await deliver_from_candidates(msg.chat.id, user, candidates, set(), status_msg=status, preset_cover=thumb)
+            else:
+                await deliver_from_candidates(
+                    msg.chat.id,
+                    user,
+                    [{"url": url, "source": src, "title": "", "artist": "", "duration": 0, "thumbnail": ""}],
+                    set(),
+                    status_msg=status,
+                )
+        except Exception as exc:
+            await status.edit_text(f"❌ {esc(str(exc)[:220])}")
         return
-    await run_search(msg, user, text)
 
-
-@dp.callback_query(F.data == "noop")
-async def cb_noop(cb: types.CallbackQuery):
-    await cb.answer()
-
-
-@dp.callback_query(F.data == "close")
-async def cb_close(cb: types.CallbackQuery):
-    await cb.answer()
-    try:
-        await cb.message.delete()
-    except Exception:
-        pass
-
-
-@dp.callback_query(F.data.startswith("menu:"))
-async def cb_menu(cb: types.CallbackQuery):
-    action = cb.data.split(":", 1)[1]
-    user = get_user_by_tg(cb.from_user.id)
-    await cb.answer()
-    back = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🏠 Меню", callback_data="menu:home")]])
-    if action == "home":
-        await cb.message.edit_text(welcome_text(user), parse_mode="HTML", reply_markup=main_menu_kb())
-    elif action == "help":
-        await cb.message.edit_text(help_text(), parse_mode="HTML", reply_markup=back)
-    elif action == "search":
-        await cb.message.edit_text(
-            "🔍 <b>Поиск трека (без YouTube)</b>\n\nОтправь название песни — я найду её в "
-            "<b>SoundCloud</b>, <b>Audius</b>, <b>Bandcamp</b> и <b>Internet Archive</b>, "
-            "а метаданные подтяну из <b>Genius / Deezer / iTunes</b>.",
-            parse_mode="HTML",
-            reply_markup=back,
-        )
-    elif action == "album":
-        await cb.message.edit_text(
-            "💿 <b>Поиск альбома</b>\n\nНапиши: <code>/album название альбома</code> — покажу треклист из Deezer.",
-            parse_mode="HTML",
-            reply_markup=back,
-        )
-    elif action == "artist":
-        await cb.message.edit_text(
-            "🎤 <b>Поиск исполнителя</b>\n\nНапиши: <code>/artist имя артиста</code> — покажу топ треков из Deezer.",
-            parse_mode="HTML",
-            reply_markup=back,
-        )
-
-
-@dp.callback_query(F.data.startswith("flt:"))
-async def cb_filter_search(cb: types.CallbackQuery):
-    flt = cb.data.split(":", 1)[1]
-    cached = search_cache.get(cb.from_user.id)
-    if not cached or time.time() > cached[0]:
-        await cb.answer("Результаты устарели — выполни поиск заново", show_alert=True)
-        return
-    data = cached[1]
-    await cb.answer()
-    await cb.message.edit_text(
-        render_search_message(data["query"], data["results"], data["meta"], flt),
-        parse_mode="HTML",
-        reply_markup=search_results_kb(data["results"], flt),
-    )
-
-
-@dp.callback_query(F.data.startswith("alb:"))
-async def cb_open_album(cb: types.CallbackQuery):
-    user = await ensure_linked(cb)
-    if not user:
-        return
-    alb_id = int(cb.data.split(":", 1)[1])
-    await cb.answer("Загружаю треклист...")
-    alb_name, tracks = await deezer_album_tracks(alb_id)
-    if not tracks:
-        await cb.message.edit_text("😕 Не удалось получить треклист альбома.")
-        return
-    meta_pick_cache[cb.from_user.id] = (time.time() + SEARCH_CACHE_TTL, tracks)
-    rows = [
-        [InlineKeyboardButton(text=f"⬇️ {i + 1}. {t['title'][:30]} ({fmt_duration(t['duration'])})", callback_data=f"pk:{i}")]
-        for i, t in enumerate(tracks[:12])
-    ]
-    rows.append([InlineKeyboardButton(text="🏠 Меню", callback_data="menu:home")])
-    await cb.message.edit_text(
-        f"💿 <b>{esc(alb_name)}</b>\nНажми на трек — найду аудио без YouTube и добавлю в приложение:",
-        parse_mode="HTML",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
-    )
-
-
-@dp.callback_query(F.data.startswith("art:"))
-async def cb_open_artist(cb: types.CallbackQuery):
-    user = await ensure_linked(cb)
-    if not user:
-        return
-    art_id = int(cb.data.split(":", 1)[1])
-    await cb.answer("Загружаю топ треков...")
-    art_name, tracks = await deezer_artist_top(art_id)
-    if not tracks:
-        await cb.message.edit_text("😕 Не удалось получить треки исполнителя.")
-        return
-    meta_pick_cache[cb.from_user.id] = (time.time() + SEARCH_CACHE_TTL, tracks)
-    rows = [
-        [InlineKeyboardButton(text=f"⬇️ {i + 1}. {t['title'][:30]} ({fmt_duration(t['duration'])})", callback_data=f"pk:{i}")]
-        for i, t in enumerate(tracks)
-    ]
-    rows.append([InlineKeyboardButton(text="🏠 Меню", callback_data="menu:home")])
-    await cb.message.edit_text(
-        f"🎤 <b>{esc(art_name)} — топ треков</b>\nНажми на трек — найду аудио без YouTube и добавлю в приложение:",
-        parse_mode="HTML",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
-    )
-
-
-@dp.callback_query(F.data.startswith("pk:"))
-async def cb_pick_catalog_track(cb: types.CallbackQuery):
-    user = await ensure_linked(cb)
-    if not user:
-        return
-    idx = int(cb.data.split(":", 1)[1])
-    cached = meta_pick_cache.get(cb.from_user.id)
-    if not cached or time.time() > cached[0] or idx >= len(cached[1]):
-        await cb.answer("Список устарел — повтори запрос", show_alert=True)
-        return
-    t = cached[1][idx]
-    query = f"{t['artist']} - {t['title']}".strip(" -")
-    await cb.answer("Ищу аудио...")
-    status = await cb.message.answer(f"🔎 Ищу аудио для <b>{esc(query)}</b>...", parse_mode="HTML")
-    matches = await search_all_sources(query, limit=3)
-    if not matches:
-        await status.edit_text(f"😕 Не нашёл аудио для «{esc(query)}» в открытых источниках.", parse_mode="HTML")
-        return
-    picked = matches[0]
-    await process_link_download(
-        cb.message.chat.id,
-        status,
-        user,
-        picked["url"],
-        preset_title=t["title"],
-        preset_artist=t["artist"],
-        preset_album=t.get("album", ""),
-        preset_year=t.get("year", ""),
-        preset_cover=t.get("cover_url") or picked.get("thumbnail", ""),
-        preset_duration=int(t.get("duration") or picked.get("duration") or 0),
-        source_override=picked["source"],
-    )
-
-
-@dp.callback_query(F.data.startswith("tracks:") | F.data.startswith("liked:"))
-async def cb_tracks_page(cb: types.CallbackQuery):
-    user = await ensure_linked(cb)
-    if not user:
-        return
-    prefix, page_s = cb.data.split(":", 1)
-    page = max(0, int(page_s))
-    rows = sorted((t for t in db_cache["tracks"] if t["user_id"] == user["id"]), key=lambda x: x["id"], reverse=True)
-    if prefix == "liked":
-        rows = [t for t in rows if t.get("liked")]
-        title = f"❤️ <b>Любимые треки ({len(rows)}):</b>"
-        empty = "❤️ Любимых треков пока нет."
-    else:
-        title = f"🎵 <b>Мои треки ({len(rows)}):</b>"
-        empty = "🎵 Медиатека пока пуста. Отправь название песни или ссылку!"
-    await cb.answer()
-    if not rows:
-        await cb.message.edit_text(empty, parse_mode="HTML", reply_markup=main_menu_kb())
-        return
-    await cb.message.edit_text(title, parse_mode="HTML", reply_markup=user_tracks_page_kb(rows, page, prefix))
-
-
-@dp.callback_query(F.data.startswith("pls:"))
-async def cb_pls(cb: types.CallbackQuery):
-    user = await ensure_linked(cb)
-    if not user:
-        return
-    pls = [p for p in db_cache["playlists"] if p["user_id"] == user["id"]]
-    await cb.answer()
-    if not pls:
-        await cb.message.edit_text(
-            "📂 Плейлистов пока нет. Создай их в веб-приложении!",
-            reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-                [InlineKeyboardButton(text="🏠 Меню", callback_data="menu:home")]
-            ]),
-        )
-        return
-    lines = ["📂 <b>Твои плейлисты:</b>\n"]
-    for p in pls:
-        lines.append(f"• <b>{esc(p['name'])}</b> — {len(p.get('track_ids', []))} треков")
-    await cb.message.edit_text(
-        "\n".join(lines),
-        parse_mode="HTML",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text="🏠 Меню", callback_data="menu:home")]
-        ]),
-    )
-
-
-@dp.callback_query(F.data.startswith("dl:"))
-async def cb_download_search_item(cb: types.CallbackQuery):
-    user = await ensure_linked(cb)
-    if not user:
-        return
-    idx = int(cb.data.split(":", 1)[1])
-    cached = search_cache.get(cb.from_user.id)
-    if not cached or time.time() > cached[0] or idx >= len(cached[1]["results"]):
-        await cb.answer("Результаты устарели — выполни поиск заново", show_alert=True)
-        return
-    item = cached[1]["results"][idx]
-    await cb.answer("Начинаю загрузку...")
-    status = await cb.message.answer(
-        f"⏳ Готовлю: <b>{esc(item['title'])}</b> ({esc(SOURCE_BADGES.get(item['source'], item['source']))})",
-        parse_mode="HTML",
-    )
-    artist, title = split_artist_title(item["title"], item.get("artist", ""))
-    await process_link_download(
-        cb.message.chat.id,
-        status,
-        user,
-        item["url"],
-        preset_title=title,
-        preset_artist=artist,
-        preset_cover=item.get("thumbnail", ""),
-        preset_duration=int(item.get("duration") or 0),
-        source_override=item.get("source", "soundcloud"),
-    )
+    await instant_search_and_send(msg, user, text)
 
 
 @dp.callback_query(F.data.startswith("trk:"))
@@ -1668,29 +1076,29 @@ async def cb_track_action(cb: types.CallbackQuery):
     if action == "like":
         track["liked"] = not bool(track.get("liked", False))
         await save_db()
-        await cb.answer("Добавлено в любимые" if track["liked"] else "Убрано из любимых")
-        await cb.message.edit_reply_markup(reply_markup=track_card_kb(track))
+        await cb.answer("В любимых" if track["liked"] else "Убрано")
+        has_retry = tid in retry_cache and time.time() < retry_cache[tid][0]
+        await cb.message.edit_reply_markup(reply_markup=track_kb(track, has_retry=has_retry))
     elif action == "del":
         db_cache["tracks"] = [t for t in db_cache["tracks"] if not (t["id"] == tid and t["user_id"] == user["id"])]
         for p in db_cache["playlists"]:
             if p["user_id"] == user["id"] and tid in p.get("track_ids", []):
                 p["track_ids"].remove(tid)
+        retry_cache.pop(tid, None)
         await save_db()
-        await cb.answer("Трек удалён")
-        await cb.message.edit_text("🗑 Трек удалён из медиатеки.", reply_markup=main_menu_kb())
-    elif action == "show":
-        await cb.answer()
-        badge = SOURCE_BADGES.get(track.get("source", "telegram"), "Трек")
-        extra = ""
-        if track.get("album"):
-            extra += f"\n💿 {esc(track['album'])}" + (f" ({esc(track['year'])})" if track.get("year") else "")
-        await cb.message.edit_text(
-            f"🎵 <b>{esc(track['title'])}</b>\n"
-            f"👤 {esc(track['artist'])}{extra}\n"
-            f"⏱ {fmt_duration(track.get('duration'))}  ·  {esc(badge)}",
-            parse_mode="HTML",
-            reply_markup=track_card_kb(track),
-        )
+        await cb.answer("Удалено")
+        try:
+            await cb.message.delete()
+        except Exception:
+            pass
+    elif action == "retry":
+        cached = retry_cache.get(tid)
+        if not cached or time.time() > cached[0]:
+            await cb.answer("Список вариантов устарел", show_alert=True)
+            return
+        await cb.answer("Ищу другой вариант...")
+        status = await cb.message.answer("🔁 Подбираю другой файл...")
+        await deliver_from_candidates(cached[1]["chat_id"], user, cached[1]["candidates"], cached[1]["tried"], status_msg=status)
 
 
 # ---------------------------------------------------------------------------
@@ -1704,13 +1112,9 @@ async def lifespan(app: FastAPI):
     if bot:
         try:
             await bot.set_my_commands([
-                BotCommand(command="start", description="Главное меню"),
-                BotCommand(command="search", description="Поиск трека (без YouTube)"),
-                BotCommand(command="album", description="Поиск альбома (Deezer)"),
-                BotCommand(command="artist", description="Топ треков артиста (Deezer)"),
-                BotCommand(command="tracks", description="Мои треки"),
-                BotCommand(command="playlists", description="Мои плейлисты"),
-                BotCommand(command="help", description="Источники и помощь"),
+                BotCommand(command="start", description="Начать"),
+                BotCommand(command="search", description="Найти и скачать трек"),
+                BotCommand(command="help", description="Помощь"),
             ])
         except Exception as exc:
             log.warning("Could not set bot commands: %s", exc)
@@ -1782,6 +1186,15 @@ def get_me(user=Depends(get_user_by_token)):
 def get_tracks(user=Depends(get_user_by_token)):
     rows = [t for t in db_cache["tracks"] if t["user_id"] == user["id"]]
     return sorted(rows, key=lambda x: x["id"], reverse=True)
+
+
+@app.post("/api/tracks/{track_id}/enrich")
+async def api_enrich_track(track_id: int, user=Depends(get_user_by_token)):
+    track = next((t for t in db_cache["tracks"] if t["id"] == track_id and t["user_id"] == user["id"]), None)
+    if not track:
+        raise HTTPException(404, "Track not found")
+    updated = await enrich_track_record(track_id)
+    return updated
 
 
 @app.post("/api/tracks/{track_id}/like")

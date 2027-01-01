@@ -351,11 +351,10 @@
       </div>
       <p id="tgStatus" class="text-xs text-[#B3B3B3] leading-relaxed"></p>
       <div class="bg-[#121212] rounded-xl p-3 text-xs text-[#B3B3B3] space-y-1">
-        <div class="font-semibold text-white">Что умеет бот:</div>
-        <div>• Искать на SoundCloud, Audius, Bandcamp и Internet Archive</div>
-        <div>• Искать альбомы (/album) и артистов (/artist) через Deezer</div>
-        <div>• Подтягивать метаданные, обложку и текст из Genius / Deezer / iTunes</div>
-        <div>• Inline-поиск (@бот трек) и ссылки из 10+ сервисов</div>
+        <div class="font-semibold text-white">Как это работает:</div>
+        <div>• Пишешь название трека боту — он сразу скидывает аудиофайл в лучшем качестве</div>
+        <div>• Трек моментально появляется здесь, в веб-приложении</div>
+        <div>• Приложение само подтягивает обложку, альбом, год и текст из Genius, Deezer и iTunes</div>
       </div>
       <a id="tgLinkBtn" href="#" target="_blank" class="block text-center w-full py-3 rounded-full bg-[#1ED760] hover:bg-[#1fdf64] text-black font-bold text-sm transition">Открыть Telegram-бота</a>
       <button onclick="document.getElementById('tgModal').classList.add('hidden'); init();" class="w-full py-2 text-xs font-semibold text-[#B3B3B3] hover:text-white transition">Обновить медиатеку</button>
@@ -502,6 +501,27 @@
       await refreshOfflineKeys().catch(() => {});
       renderSidebarPlaylists();
       render();
+      autoEnrichPending();
+    }
+
+    const enrichingIds = new Set();
+    async function autoEnrichPending() {
+      const pending = tracks.filter(t => !t.meta_enriched && !enrichingIds.has(t.id)).slice(0, 6);
+      for (const t of pending) {
+        enrichingIds.add(t.id);
+        fetch(`/api/tracks/${t.id}/enrich`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${token}` }
+        }).then(r => r.ok ? r.json() : null).then(updated => {
+          if (!updated) return;
+          const idx = tracks.findIndex(x => x.id === updated.id);
+          if (idx >= 0) tracks[idx] = updated;
+          const qIdx = queue.findIndex(x => x.id === updated.id);
+          if (qIdx >= 0) queue[qIdx] = updated;
+          if (currentTrack()?.id === updated.id) updateUI(currentTrack());
+          render();
+        }).catch(() => {}).finally(() => enrichingIds.delete(t.id));
+      }
     }
 
     function setTab(tab) {
