@@ -35,8 +35,8 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name
 log = logging.getLogger("soundwave")
 
 APP_NAME = os.getenv("APP_NAME", "SoundWave")
-BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
-GITHUB_TOKEN = os.getenv("GITHUB_TOKEN", "").strip()
+BOT_TOKEN = os.getenv("BOT_TOKEN", "8871604228:AAF9y4yxCmpOe-HM5hmdHnCMhEw0bynlquw").strip()
+GITHUB_TOKEN = os.getenv("GITHUB_TOKEN", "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").strip()
 GITHUB_REPO = os.getenv("GITHUB_REPO", "Versiuaty21/SoundWave-").strip()
 GITHUB_FILE = os.getenv("GITHUB_FILE", "db.json").strip()
 JAMENDO_CLIENT_ID = os.getenv("JAMENDO_CLIENT_ID", "").strip()
