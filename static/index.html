@@ -346,15 +346,16 @@
         <img src="/static/icon.svg" class="w-10 h-10 rounded-xl" alt="">
         <div>
           <h2 class="text-lg font-bold leading-tight">Загрузка через бота</h2>
-          <p class="text-xs text-[#B3B3B3]">SoundCloud · Audius · Яндекс · Genius</p>
+          <p class="text-xs text-[#B3B3B3]">SoundCloud · Audius · Bandcamp · Archive · Genius</p>
         </div>
       </div>
       <p id="tgStatus" class="text-xs text-[#B3B3B3] leading-relaxed"></p>
       <div class="bg-[#121212] rounded-xl p-3 text-xs text-[#B3B3B3] space-y-1">
         <div class="font-semibold text-white">Что умеет бот:</div>
-        <div>• Искать песни на SoundCloud и Audius (без YouTube)</div>
-        <div>• Подтягивать метаданные, обложку и текст из Genius, Deezer, iTunes</div>
-        <div>• Качать по ссылкам SoundCloud, Яндекс, Spotify, Audius</div>
+        <div>• Искать на SoundCloud, Audius, Bandcamp и Internet Archive</div>
+        <div>• Искать альбомы (/album) и артистов (/artist) через Deezer</div>
+        <div>• Подтягивать метаданные, обложку и текст из Genius / Deezer / iTunes</div>
+        <div>• Inline-поиск (@бот трек) и ссылки из 10+ сервисов</div>
       </div>
       <a id="tgLinkBtn" href="#" target="_blank" class="block text-center w-full py-3 rounded-full bg-[#1ED760] hover:bg-[#1fdf64] text-black font-bold text-sm transition">Открыть Telegram-бота</a>
       <button onclick="document.getElementById('tgModal').classList.add('hidden'); init();" class="w-full py-2 text-xs font-semibold text-[#B3B3B3] hover:text-white transition">Обновить медиатеку</button>
@@ -377,7 +378,7 @@
     const PAUSE_SVG = '<svg class="w-4 h-4" viewBox="0 0 24 24" fill="currentColor"><path d="M6 5h4v14H6zm8 0h4v14h-4z"/></svg>';
     const PLAY_LG_SVG = '<svg class="w-7 h-7 ml-0.5" viewBox="0 0 24 24" fill="currentColor"><path d="M8 5v14l11-7z"/></svg>';
     const PAUSE_LG_SVG = '<svg class="w-7 h-7" viewBox="0 0 24 24" fill="currentColor"><path d="M6 5h4v14H6zm8 0h4v14h-4z"/></svg>';
-    const SOURCE_LABELS = { soundcloud: 'SoundCloud', audius: 'Audius', yandex: 'Яндекс', spotify: 'Spotify', youtube: 'YouTube', telegram: 'Telegram', link: 'Ссылка' };
+    const SOURCE_LABELS = { soundcloud: 'SoundCloud', audius: 'Audius', bandcamp: 'Bandcamp', archive: 'Archive', jamendo: 'Jamendo', audiomack: 'Audiomack', mixcloud: 'Mixcloud', hearthis: 'Hearthis', yandex: 'Яндекс', deezer: 'Deezer', apple: 'Apple Music', spotify: 'Spotify', youtube: 'YouTube', direct: 'MP3', telegram: 'Telegram', link: 'Ссылка' };
 
     const audio = document.getElementById('audioEl');
     let token = localStorage.getItem('sw_token');
