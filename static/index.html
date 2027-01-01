@@ -1,0 +1,380 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="theme-color" content="#0a0a0c">
+  <link rel="manifest" href="/static/manifest.json">
+  <title>SoundWave</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <style>
+    * { -webkit-tap-highlight-color: transparent; box-sizing: border-box; }
+    body { background: #0a0a0c; color: #f4f4f5; font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", sans-serif; overscroll-behavior-y: none; }
+    .glass { background: rgba(18, 18, 22, 0.82); backdrop-filter: blur(28px); -webkit-backdrop-filter: blur(28px); border-top: 1px solid rgba(255,255,255,0.08); }
+    .safe-top { padding-top: max(1rem, env(safe-area-inset-top)); }
+    .safe-bottom { padding-bottom: max(0.85rem, env(safe-area-inset-bottom)); }
+    input[type="range"] { -webkit-appearance: none; background: rgba(255,255,255,0.2); height: 4px; border-radius: 99px; outline: none; }
+    input[type="range"]::-webkit-slider-thumb { -webkit-appearance: none; width: 13px; height: 13px; border-radius: 50%; background: #1DB954; }
+    .no-scrollbar::-webkit-scrollbar { display: none; }
+    .no-scrollbar { -ms-overflow-style: none; scrollbar-width: none; }
+  </style>
+</head>
+<body class="min-h-screen flex flex-col">
+  <!-- Авторизация -->
+  <div id="authScreen" class="fixed inset-0 z-50 bg-[#0a0a0c] flex flex-col justify-center px-6 hidden">
+    <div class="w-full max-w-sm mx-auto space-y-6">
+      <div class="text-center space-y-2">
+        <div class="w-16 h-16 mx-auto rounded-2xl bg-[#1DB954] flex items-center justify-center shadow-lg shadow-[#1DB954]/25">
+          <svg class="w-9 h-9 text-black" fill="currentColor" viewBox="0 0 24 24"><path d="M12 3v10.55A4 4 0 1 0 14 17V7h4V3h-6z"/></svg>
+        </div>
+        <h1 class="text-3xl font-bold">SoundWave</h1>
+        <p class="text-xs text-zinc-400">Аккаунты, плейлисты, авто-обложки и оффлайн</p>
+      </div>
+      <div class="space-y-3">
+        <input id="authUser" type="text" placeholder="Логин" class="w-full px-4 py-3.5 rounded-2xl bg-zinc-900 border border-zinc-800 outline-none text-white">
+        <input id="authPass" type="password" placeholder="Пароль" class="w-full px-4 py-3.5 rounded-2xl bg-zinc-900 border border-zinc-800 outline-none text-white">
+      </div>
+      <p id="authErr" class="text-rose-400 text-xs text-center hidden"></p>
+      <div class="space-y-2.5">
+        <button onclick="doAuth('login')" class="w-full py-3.5 rounded-2xl bg-[#1DB954] text-black font-bold">Войти</button>
+        <button onclick="doAuth('register')" class="w-full py-3.5 rounded-2xl bg-zinc-900 text-zinc-200 border border-zinc-800">Создать аккаунт</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Основной экран -->
+  <div id="mainApp" class="flex-1 flex flex-col hidden pb-44">
+    <header class="safe-top px-5 pb-3 flex items-center justify-between sticky top-0 z-20 bg-[#0a0a0c]/85 backdrop-blur-xl">
+      <div>
+        <h1 id="pageTitle" class="text-2xl font-bold">Медиатека</h1>
+        <p id="userLabel" class="text-xs text-zinc-400">@user</p>
+      </div>
+      <div class="flex items-center gap-2">
+        <button onclick="openProfileModal()" class="w-9 h-9 rounded-full bg-[#1DB954] text-black font-bold text-xl flex items-center justify-center" title="Загрузить через бота">+</button>
+        <button onclick="logout()" class="px-3 h-9 rounded-full bg-zinc-900 border border-zinc-800 text-xs text-zinc-300">Выйти</button>
+      </div>
+    </header>
+
+    <div onclick="nextFact()" class="mx-4 mb-3 p-3.5 rounded-2xl bg-gradient-to-r from-zinc-900 to-[#1DB954]/10 border border-white/5 cursor-pointer">
+      <div class="text-[10px] font-bold uppercase text-[#1DB954] mb-1">Факт дня • тапни</div>
+      <p id="factText" class="text-xs text-zinc-300"></p>
+    </div>
+
+    <div class="px-4 mb-3 flex items-center gap-2 overflow-x-auto no-scrollbar">
+      <button onclick="setTab('all')" id="tab-all" class="tab-btn px-4 py-1.5 rounded-full text-xs font-semibold shrink-0">Все треки</button>
+      <button onclick="setTab('offline')" id="tab-offline" class="tab-btn px-4 py-1.5 rounded-full text-xs font-semibold shrink-0">↓ Оффлайн</button>
+      <button onclick="setTab('liked')" id="tab-liked" class="tab-btn px-4 py-1.5 rounded-full text-xs font-semibold shrink-0">♥ Любимые</button>
+      <button onclick="setTab('playlists')" id="tab-playlists" class="tab-btn px-4 py-1.5 rounded-full text-xs font-semibold shrink-0">Плейлисты</button>
+    </div>
+
+    <div id="searchWrap" class="px-4 mb-3">
+      <input id="searchInput" oninput="render()" type="text" placeholder="Поиск трека или исполнителя..." class="w-full px-4 py-2.5 rounded-xl bg-zinc-900 border border-zinc-800 text-sm outline-none">
+    </div>
+
+    <div id="playlistHeader" class="px-4 mb-3 flex items-center justify-between hidden">
+      <button onclick="closePlaylistView()" class="text-xs text-[#1DB954] font-semibold">← Плейлисты</button>
+      <button onclick="deleteCurrentPlaylist()" class="text-xs text-rose-400">Удалить</button>
+    </div>
+
+    <div id="createPlWrap" class="px-4 mb-3 hidden">
+      <button onclick="openCreatePlaylist()" class="w-full py-3 rounded-2xl bg-zinc-900 border border-dashed border-zinc-700 text-sm font-semibold">+ Новый плейлист</button>
+    </div>
+
+    <div id="contentList" class="px-4 space-y-1.5 flex-1"></div>
+  </div>
+
+  <!-- Мини-плеер -->
+  <div id="miniPlayer" onclick="openFullPlayer()" class="fixed bottom-0 left-0 right-0 z-30 glass safe-bottom px-4 pt-2.5 hidden cursor-pointer">
+    <div class="w-full h-0.5 bg-zinc-800 rounded-full mb-2.5 overflow-hidden"><div id="miniProgress" class="h-full bg-[#1DB954] w-0"></div></div>
+    <div class="flex items-center justify-between gap-3">
+      <div class="flex items-center gap-3 min-w-0">
+        <div id="miniCover" class="w-11 h-11 rounded-xl bg-zinc-800 overflow-hidden shrink-0"></div>
+        <div class="min-w-0">
+          <div id="miniTitle" class="text-sm font-semibold truncate"></div>
+          <div id="miniArtist" class="text-xs text-zinc-400 truncate"></div>
+        </div>
+      </div>
+      <div class="flex items-center gap-1 shrink-0" onclick="event.stopPropagation()">
+        <button onclick="toggleLikeCurrent()" id="miniLikeBtn" class="p-2"></button>
+        <button onclick="togglePlay()" id="miniPlayBtn" class="w-10 h-10 rounded-full bg-white text-black flex items-center justify-center font-bold">▶</button>
+        <button onclick="nextTrack()" class="p-2 text-zinc-300">⏭</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Полноэкранный плеер -->
+  <div id="fullPlayer" class="fixed inset-0 z-40 bg-gradient-to-b from-zinc-900 via-[#0a0a0c] to-[#0a0a0c] flex flex-col justify-between p-6 safe-top safe-bottom translate-y-full transition-transform duration-300">
+    <div class="flex items-center justify-between">
+      <button onclick="closeFullPlayer()" class="px-2 py-1 text-zinc-300 text-sm">⌄ Закрыть</button>
+      <span id="fullBadge" class="px-2.5 py-1 rounded-full bg-[#1DB954]/15 text-[#1DB954] text-[10px] font-bold">HI-RES</span>
+      <button onclick="openAddToPlModal(currentTrack()?.id)" class="px-2 py-1 text-zinc-300 text-sm">+ Плейлист</button>
+    </div>
+    <div id="fullCover" class="aspect-square max-w-[310px] w-full mx-auto rounded-3xl bg-zinc-800 border border-white/10 shadow-2xl overflow-hidden"></div>
+    <div class="space-y-5">
+      <div class="flex items-center justify-between gap-4">
+        <div class="min-w-0">
+          <div id="fullTitle" class="text-2xl font-bold truncate"></div>
+          <div id="fullArtist" class="text-zinc-400 truncate"></div>
+        </div>
+        <button onclick="toggleLikeCurrent()" id="fullLikeBtn" class="p-2 text-xl"></button>
+      </div>
+      <div>
+        <input id="progressBar" type="range" min="0" max="100" value="0" oninput="seekAudio(this.value)" class="w-full">
+        <div class="flex justify-between text-xs text-zinc-500 font-mono mt-1"><span id="curTime">0:00</span><span id="durTime">0:00</span></div>
+      </div>
+      <div class="flex items-center justify-between px-2">
+        <button onclick="toggleShuffle()" id="shuffleBtn" class="p-2 text-zinc-500 text-lg">🔀</button>
+        <button onclick="prevTrack()" class="text-zinc-200 text-2xl">⏮</button>
+        <button onclick="togglePlay()" id="fullPlayBtn" class="w-16 h-16 rounded-full bg-white text-black flex items-center justify-center text-xl font-bold">▶</button>
+        <button onclick="nextTrack()" class="text-zinc-200 text-2xl">⏭</button>
+        <button onclick="toggleRepeat()" id="repeatBtn" class="p-2 text-zinc-500 text-lg relative">🔁<span id="repeatDot" class="absolute top-0 right-0 text-[9px] text-[#1DB954] hidden">1</span></button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Модалка бота -->
+  <div id="tgModal" class="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-6 hidden" onclick="this.classList.add('hidden')">
+    <div class="bg-zinc-900 border border-zinc-800 rounded-3xl p-6 max-w-sm w-full space-y-4" onclick="event.stopPropagation()">
+      <h2 class="text-lg font-bold">Загрузка музыки</h2>
+      <p id="tgStatus" class="text-xs text-zinc-400"></p>
+      <a id="tgLinkBtn" href="#" target="_blank" class="block text-center w-full py-3 rounded-2xl bg-[#1DB954] text-black font-bold">Открыть бота</a>
+      <button onclick="document.getElementById('tgModal').classList.add('hidden'); init();" class="w-full py-2 text-sm text-zinc-400">Обновить</button>
+    </div>
+  </div>
+
+  <!-- Модалка плейлиста -->
+  <div id="addPlModal" class="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-6 hidden" onclick="this.classList.add('hidden')">
+    <div class="bg-zinc-900 border border-zinc-800 rounded-3xl p-5 max-w-sm w-full space-y-3" onclick="event.stopPropagation()">
+      <h2 class="text-base font-bold">В плейлист</h2>
+      <div id="addPlList" class="space-y-1.5 max-h-60 overflow-y-auto"></div>
+      <button onclick="document.getElementById('addPlModal').classList.add('hidden'); openCreatePlaylist();" class="w-full py-2.5 rounded-xl bg-zinc-800 text-xs font-semibold text-[#1DB954]">+ Создать</button>
+    </div>
+  </div>
+
+  <audio id="audioEl" preload="metadata"></audio>
+  <script>
+    const FACTS = [
+      "Первая песня в космосе — «Jingle Bells» (1965).",
+      "Темп трека влияет на пульс.",
+      "Около 80% хитов строятся на 4 аккордах.",
+      "Мозг выделяет дофамин за пару секунд до дропа."
+    ];
+    const audio = document.getElementById('audioEl');
+    let token = localStorage.getItem('sw_token'), user = null, tracks = [], playlists = [], queue = [], currentIndex = -1;
+    let currentTab = 'all', activePlaylistId = null, shuffle = false, repeatMode = 'all', factIdx = 0, trackIdForPl = null, botUsername = '', objectUrl = null;
+    let offlineIds = new Set(), downloadingIds = new Set();
+
+    function openIDB() {
+      return new Promise((res, rej) => {
+        const r = indexedDB.open('SoundWaveOfflineDB', 1);
+        r.onupgradeneeded = () => r.result.createObjectStore('audio');
+        r.onsuccess = () => res(r.result);
+        r.onerror = () => rej(r.error);
+      });
+    }
+    async function idbGetBlob(id) {
+      const db = await openIDB();
+      return new Promise((res, rej) => { const r = db.transaction('audio').objectStore('audio').get(id); r.onsuccess = () => res(r.result || null); r.onerror = () => rej(r.error); });
+    }
+    async function idbPut(id, blob) {
+      const db = await openIDB();
+      return new Promise((res, rej) => { const tx = db.transaction('audio', 'readwrite'); tx.objectStore('audio').put(blob, id); tx.oncomplete = res; tx.onerror = () => rej(tx.error); });
+    }
+    async function idbDelete(id) {
+      const db = await openIDB();
+      return new Promise((res, rej) => { const tx = db.transaction('audio', 'readwrite'); tx.objectStore('audio').delete(id); tx.oncomplete = res; tx.onerror = () => rej(tx.error); });
+    }
+    async function refreshOfflineKeys() {
+      const db = await openIDB();
+      offlineIds = new Set(await new Promise((res, rej) => { const r = db.transaction('audio').objectStore('audio').getAllKeys(); r.onsuccess = () => res(r.result || []); r.onerror = () => rej(r.error); }));
+    }
+    async function toggleOffline(id) {
+      if (downloadingIds.has(id)) return;
+      if (offlineIds.has(id)) { await idbDelete(id); offlineIds.delete(id); render(); return; }
+      downloadingIds.add(id); render();
+      try {
+        const res = await fetch(`/api/stream/${id}?token=${encodeURIComponent(token)}`);
+        if (!res.ok) throw 0;
+        await idbPut(id, await res.blob());
+        offlineIds.add(id);
+      } catch { alert('Не удалось скачать трек в оффлайн'); }
+      finally { downloadingIds.delete(id); render(); }
+    }
+
+    const fmtTime = s => (!s || isNaN(s)) ? '0:00' : `${Math.floor(s/60)}:${Math.floor(s%60).toString().padStart(2,'0')}`;
+    const currentTrack = () => (currentIndex >= 0 && queue[currentIndex]) ? queue[currentIndex] : null;
+    const coverHtml = (url, big = false) => url
+      ? `<img src="${url}" class="w-full h-full object-cover" loading="lazy">`
+      : `<div class="w-full h-full bg-zinc-800 flex items-center justify-center text-zinc-500 ${big ? 'text-6xl' : 'text-base'}">♪</div>`;
+    const heartHtml = f => f ? '<span class="text-[#1DB954]">♥</span>' : '<span class="text-zinc-500">♡</span>';
+    function nextFact() { factIdx = (factIdx + 1) % FACTS.length; document.getElementById('factText').textContent = FACTS[factIdx]; }
+
+    async function init() {
+      document.getElementById('factText').textContent = FACTS[factIdx];
+      await refreshOfflineKeys().catch(() => {});
+      botUsername = (await fetch('/api/bot-info').then(r => r.json()).catch(() => ({}))).username || '';
+      if (!token) return showAuth();
+      const res = await fetch('/api/me', { headers: { Authorization: `Bearer ${token}` } });
+      if (!res.ok) return logout();
+      user = await res.json();
+      document.getElementById('userLabel').textContent = `@${user.username} • ${user.tg_linked ? 'бот привязан' : 'бот не привязан'}`;
+      document.getElementById('tgStatus').textContent = user.tg_linked
+        ? `Аккаунт привязан к @${botUsername}. Кидай аудио до 20 МБ.`
+        : `Нажми кнопку ниже и запусти @${botUsername}, чтобы привязать аккаунт.`;
+      document.getElementById('tgLinkBtn').href = botUsername ? `https://t.me/${botUsername}?start=${user.tg_code}` : '#';
+      document.getElementById('authScreen').classList.add('hidden');
+      document.getElementById('mainApp').classList.remove('hidden');
+      setTab('all');
+      await loadAll();
+    }
+    function showAuth() { document.getElementById('authScreen').classList.remove('hidden'); document.getElementById('mainApp').classList.add('hidden'); }
+    async function doAuth(type) {
+      const username = document.getElementById('authUser').value.trim(), password = document.getElementById('authPass').value;
+      const err = document.getElementById('authErr'); err.classList.add('hidden');
+      const res = await fetch(`/api/${type}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username, password }) });
+      const data = await res.json();
+      if (!res.ok) { err.textContent = data.detail || 'Ошибка'; err.classList.remove('hidden'); return; }
+      token = data.token; localStorage.setItem('sw_token', token); init();
+    }
+    function logout() { localStorage.removeItem('sw_token'); token = null; audio.pause(); showAuth(); }
+    async function loadAll() {
+      const [tr, pl] = await Promise.all([
+        fetch('/api/tracks', { headers: { Authorization: `Bearer ${token}` } }).catch(() => null),
+        fetch('/api/playlists', { headers: { Authorization: `Bearer ${token}` } }).catch(() => null),
+      ]);
+      if (tr && tr.ok) tracks = await tr.json();
+      if (pl && pl.ok) playlists = await pl.json();
+      await refreshOfflineKeys().catch(() => {});
+      render();
+    }
+    function setTab(tab) {
+      currentTab = tab; activePlaylistId = null;
+      document.querySelectorAll('.tab-btn').forEach(b => b.className = 'tab-btn px-4 py-1.5 rounded-full text-xs font-semibold shrink-0 bg-zinc-900 text-zinc-300');
+      document.getElementById(`tab-${tab}`).className = 'tab-btn px-4 py-1.5 rounded-full text-xs font-semibold shrink-0 bg-[#1DB954] text-black';
+      render();
+    }
+    function openPlaylist(id) { activePlaylistId = id; render(); }
+    function closePlaylistView() { activePlaylistId = null; render(); }
+
+    function render() {
+      const list = document.getElementById('contentList'), q = document.getElementById('searchInput').value.toLowerCase();
+      document.getElementById('playlistHeader').classList.add('hidden');
+      document.getElementById('createPlWrap').classList.add('hidden');
+      document.getElementById('searchWrap').classList.remove('hidden');
+
+      if (currentTab === 'playlists' && activePlaylistId === null) {
+        document.getElementById('pageTitle').textContent = 'Плейлисты';
+        document.getElementById('searchWrap').classList.add('hidden');
+        document.getElementById('createPlWrap').classList.remove('hidden');
+        list.innerHTML = playlists.map(p => {
+          const firstTr = tracks.find(t => (p.track_ids || []).includes(t.id) && t.cover_url);
+          return `<div onclick="openPlaylist(${p.id})" class="flex items-center justify-between p-3 rounded-2xl bg-zinc-900/70 cursor-pointer"><div class="flex items-center gap-3 min-w-0"><div class="w-12 h-12 rounded-xl overflow-hidden shrink-0">${coverHtml(firstTr?.cover_url)}</div><div class="min-w-0"><div class="text-sm font-semibold truncate">${p.name}</div><div class="text-xs text-zinc-400">${(p.track_ids||[]).length} треков</div></div></div><span class="text-zinc-500">›</span></div>`;
+        }).join('') || '<div class="text-center py-12 text-zinc-500 text-sm">Пусто</div>';
+        return;
+      }
+
+      let src = tracks;
+      if (currentTab === 'offline') { document.getElementById('pageTitle').textContent = 'Оффлайн'; src = tracks.filter(t => offlineIds.has(t.id)); }
+      else if (currentTab === 'liked') { document.getElementById('pageTitle').textContent = 'Любимые'; src = tracks.filter(t => t.liked); }
+      else if (currentTab === 'playlists' && activePlaylistId !== null) {
+        const pl = playlists.find(p => p.id === activePlaylistId);
+        document.getElementById('pageTitle').textContent = pl ? pl.name : 'Плейлист';
+        document.getElementById('playlistHeader').classList.remove('hidden');
+        src = pl ? tracks.filter(t => (pl.track_ids || []).includes(t.id)) : [];
+      } else document.getElementById('pageTitle').textContent = 'Медиатека';
+
+      const filtered = src.filter(t => t.title.toLowerCase().includes(q) || t.artist.toLowerCase().includes(q));
+      const cur = currentTrack();
+      list.innerHTML = filtered.map(t => {
+        const isCur = cur && cur.id === t.id;
+        const dlLabel = downloadingIds.has(t.id) ? '...' : (offlineIds.has(t.id) ? '✓' : '↓');
+        return `<div onclick="playFromList(${t.id})" class="flex items-center justify-between p-2.5 rounded-2xl ${isCur ? 'bg-zinc-800' : 'hover:bg-zinc-900/70'} cursor-pointer"><div class="flex items-center gap-3 min-w-0"><div class="w-12 h-12 rounded-xl overflow-hidden shrink-0">${coverHtml(t.cover_url)}</div><div class="min-w-0"><div class="text-sm font-semibold truncate ${isCur ? 'text-[#1DB954]' : ''}">${t.title}</div><div class="text-xs text-zinc-400 truncate">${t.artist}</div></div></div><div class="flex items-center gap-1 shrink-0" onclick="event.stopPropagation()"><button onclick="toggleOffline(${t.id})" class="px-2 py-1 text-xs ${offlineIds.has(t.id)?'text-[#1DB954]':'text-zinc-400'}">${dlLabel}</button><button onclick="toggleLike(${t.id})" class="p-1.5">${heartHtml(t.liked)}</button><button onclick="openAddToPlModal(${t.id})" class="p-1.5 text-zinc-400">+</button><button onclick="delTrack(${t.id})" class="p-1.5 text-zinc-600">×</button></div></div>`;
+      }).join('') || '<div class="text-center py-12 text-zinc-500 text-sm">Пусто</div>';
+    }
+
+    function getActiveSourceList() {
+      if (currentTab === 'offline') return tracks.filter(t => offlineIds.has(t.id));
+      if (currentTab === 'liked') return tracks.filter(t => t.liked);
+      if (currentTab === 'playlists' && activePlaylistId !== null) {
+        const pl = playlists.find(p => p.id === activePlaylistId);
+        return pl ? tracks.filter(t => (pl.track_ids || []).includes(t.id)) : [];
+      }
+      return tracks;
+    }
+    function playFromList(id) { queue = [...getActiveSourceList()]; currentIndex = queue.findIndex(t => t.id === id); if (currentIndex >= 0) playCurrent(); }
+    async function playCurrent() {
+      const t = currentTrack(); if (!t) return;
+      if (objectUrl) { URL.revokeObjectURL(objectUrl); objectUrl = null; }
+      const blob = await idbGetBlob(t.id).catch(() => null);
+      if (blob) { objectUrl = URL.createObjectURL(blob); audio.src = objectUrl; }
+      else audio.src = `/api/stream/${t.id}?token=${encodeURIComponent(token)}`;
+      audio.play().catch(() => {});
+      updateUI(t); setupMediaSession(t); render();
+    }
+    function updateUI(t) {
+      document.getElementById('miniPlayer').classList.remove('hidden');
+      document.getElementById('miniTitle').textContent = t.title; document.getElementById('miniArtist').textContent = t.artist;
+      document.getElementById('miniCover').innerHTML = coverHtml(t.cover_url); document.getElementById('miniLikeBtn').innerHTML = heartHtml(t.liked);
+      document.getElementById('fullTitle').textContent = t.title; document.getElementById('fullArtist').textContent = t.artist;
+      document.getElementById('fullCover').innerHTML = coverHtml(t.cover_url, true); document.getElementById('fullLikeBtn').innerHTML = heartHtml(t.liked);
+      document.getElementById('fullBadge').textContent = t.mime_type.replace('audio/', '').toUpperCase();
+    }
+    function togglePlay() { if (!audio.src) return; audio.paused ? audio.play() : audio.pause(); }
+    function nextTrack() {
+      if (!queue.length) return;
+      if (repeatMode === 'one') { audio.currentTime = 0; audio.play(); return; }
+      currentIndex = shuffle && queue.length > 1 ? Math.floor(Math.random() * queue.length) : (currentIndex + 1) % queue.length;
+      playCurrent();
+    }
+    function prevTrack() { if (!queue.length) return; if (audio.currentTime > 3) { audio.currentTime = 0; return; } currentIndex = (currentIndex - 1 + queue.length) % queue.length; playCurrent(); }
+    function toggleShuffle() { shuffle = !shuffle; document.getElementById('shuffleBtn').classList.toggle('text-[#1DB954]', shuffle); }
+    function toggleRepeat() { repeatMode = repeatMode === 'all' ? 'one' : (repeatMode === 'one' ? 'off' : 'all'); document.getElementById('repeatBtn').classList.toggle('text-[#1DB954]', repeatMode !== 'off'); document.getElementById('repeatDot').classList.toggle('hidden', repeatMode !== 'one'); }
+    function seekAudio(v) { if (audio.duration) audio.currentTime = (v / 100) * audio.duration; }
+    async function toggleLike(id) {
+      const r = await fetch(`/api/tracks/${id}/like`, { method: 'POST', headers: { Authorization: `Bearer ${token}` } });
+      if (!r.ok) return; const { liked } = await r.json();
+      [...tracks, ...queue].forEach(t => { if (t.id === id) t.liked = liked; });
+      if (currentTrack()?.id === id) updateUI(currentTrack()); render();
+    }
+    function toggleLikeCurrent() { const t = currentTrack(); if (t) toggleLike(t.id); }
+    async function delTrack(id) {
+      if (currentTab === 'playlists' && activePlaylistId !== null) await fetch(`/api/playlists/${activePlaylistId}/tracks/${id}`, { method: 'DELETE', headers: { Authorization: `Bearer ${token}` } });
+      else { await fetch(`/api/tracks/${id}`, { method: 'DELETE', headers: { Authorization: `Bearer ${token}` } }); await idbDelete(id).catch(() => {}); offlineIds.delete(id); }
+      await loadAll();
+    }
+    async function openCreatePlaylist() { const name = prompt('Название:'); if (!name?.trim()) return; await fetch('/api/playlists', { method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ name: name.trim() }) }); await loadAll(); }
+    async function deleteCurrentPlaylist() { if (!activePlaylistId) return; await fetch(`/api/playlists/${activePlaylistId}`, { method: 'DELETE', headers: { Authorization: `Bearer ${token}` } }); activePlaylistId = null; await loadAll(); }
+    function openAddToPlModal(id) {
+      if (!id) return; trackIdForPl = id;
+      document.getElementById('addPlList').innerHTML = playlists.map(p => `<button onclick="addTrackToPl(${p.id})" class="w-full text-left px-3.5 py-2.5 rounded-xl bg-zinc-800 text-sm">${p.name}</button>`).join('') || '<div class="text-xs text-zinc-400">Нет плейлистов</div>';
+      document.getElementById('addPlModal').classList.remove('hidden');
+    }
+    async function addTrackToPl(plId) { await fetch(`/api/playlists/${plId}/tracks`, { method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ track_id: trackIdForPl }) }); document.getElementById('addPlModal').classList.add('hidden'); await loadAll(); }
+    function openFullPlayer() { document.getElementById('fullPlayer').classList.remove('translate-y-full'); }
+    function closeFullPlayer() { document.getElementById('fullPlayer').classList.add('translate-y-full'); }
+    function openProfileModal() { document.getElementById('tgModal').classList.remove('hidden'); }
+
+    audio.addEventListener('play', () => { document.getElementById('miniPlayBtn').textContent = '⏸'; document.getElementById('fullPlayBtn').textContent = '⏸'; });
+    audio.addEventListener('pause', () => { document.getElementById('miniPlayBtn').textContent = '▶'; document.getElementById('fullPlayBtn').textContent = '▶'; });
+    audio.addEventListener('timeupdate', () => {
+      if (!audio.duration) return;
+      const pct = (audio.currentTime / audio.duration) * 100;
+      document.getElementById('progressBar').value = pct; document.getElementById('miniProgress').style.width = `${pct}%`;
+      document.getElementById('curTime').textContent = fmtTime(audio.currentTime); document.getElementById('durTime').textContent = fmtTime(audio.duration);
+    });
+    audio.addEventListener('ended', nextTrack);
+
+    function setupMediaSession(t) {
+      if (!('mediaSession' in navigator)) return;
+      navigator.mediaSession.metadata = new MediaMetadata({ title: t.title, artist: t.artist, album: 'SoundWave', artwork: t.cover_url ? [{ src: t.cover_url, sizes: '600x600', type: 'image/jpeg' }] : [] });
+      navigator.mediaSession.setActionHandler('play', () => audio.play());
+      navigator.mediaSession.setActionHandler('pause', () => audio.pause());
+      navigator.mediaSession.setActionHandler('previoustrack', prevTrack);
+      navigator.mediaSession.setActionHandler('nexttrack', nextTrack);
+    }
+    init();
+  </script>
+</body>
+</html>
