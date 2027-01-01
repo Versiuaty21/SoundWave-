@@ -9,7 +9,7 @@
   <link rel="icon" type="image/svg+xml" href="/static/icon.svg">
   <link rel="apple-touch-icon" href="/static/icon.svg">
   <link rel="manifest" href="/static/manifest.json">
-  <title>Анальный инструмент</title>
+  <title>FartSounds</title>
   <script src="https://cdn.tailwindcss.com"></script>
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -86,7 +86,7 @@
     <div class="w-full max-w-md bg-[#121212] rounded-2xl p-8 md:p-10 shadow-2xl border border-white/5 space-y-6">
       <div class="flex flex-col items-center text-center gap-3">
         <img src="/static/icon.svg" alt="Логотип" class="w-14 h-14 rounded-2xl shadow-lg shadow-[#1DB954]/20">
-        <h1 class="text-2xl md:text-3xl font-extrabold tracking-tight">Анальный инструмент</h1>
+        <h1 class="text-2xl md:text-3xl font-extrabold tracking-tight">FartSounds</h1>
         <p class="text-sm text-[#B3B3B3]">Твоя личная медиатека в стиле Spotify с мгновенным ботом</p>
       </div>
       <div class="space-y-4">
@@ -118,7 +118,7 @@
         <div class="bg-[#121212] rounded-lg p-3 space-y-1">
           <div class="flex items-center gap-3 px-2 py-1.5 mb-1">
             <img src="/static/icon.svg" alt="" class="w-8 h-8 rounded-lg shrink-0">
-            <span class="font-extrabold text-[15px] tracking-tight truncate">Анальный инструмент</span>
+            <span class="font-extrabold text-[15px] tracking-tight truncate">FartSounds</span>
           </div>
           <button onclick="navigate('all')" data-nav="all" class="nav-btn w-full flex items-center gap-4 px-3 py-2.5 rounded-md text-sm font-bold transition">
             <svg class="w-5 h-5 shrink-0" viewBox="0 0 24 24" fill="currentColor"><path d="M12.5 3.247a1 1 0 0 0-1 0L4 7.577V20h4.5v-6a1 1 0 0 1 1-1h5a1 1 0 0 1 1 1v6H20V7.577l-7.5-4.33z"/></svg>
@@ -1345,7 +1345,7 @@
     function setupMediaSession(t) {
       if (!('mediaSession' in navigator)) return;
       navigator.mediaSession.metadata = new MediaMetadata({
-        title: t.title, artist: t.artist, album: t.album || 'Анальный инструмент',
+        title: t.title, artist: t.artist, album: t.album || 'FartSounds',
         artwork: t.cover_url ? [{ src: t.cover_url, sizes: '600x600', type: 'image/jpeg' }] : []
       });
       navigator.mediaSession.setActionHandler('play', () => audio.play());
