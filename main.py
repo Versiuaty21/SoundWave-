@@ -16,7 +16,7 @@ from pydantic import BaseModel
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "8871604228:AAF9y4yxCmpOe-HM5hmdHnCMhEw0bynlquw")
 GITHUB_TOKEN = os.getenv("GITHUB_TOKEN", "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")
-GITHUB_REPO = os.getenv("GITHUB_REPO", "Versiuaty21/soundwave")
+GITHUB_REPO = os.getenv("GITHUB_REPO", "Versiuaty21/SoundWave-")
 GITHUB_FILE = "db.json"
 
 db_lock = asyncio.Lock()
