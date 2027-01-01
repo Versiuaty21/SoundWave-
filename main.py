@@ -1140,6 +1140,12 @@ class AuthData(BaseModel):
 
 class PlaylistCreate(BaseModel):
     name: str
+    description: str = ""
+
+
+class PlaylistUpdate(BaseModel):
+    name: Optional[str] = None
+    description: Optional[str] = None
 
 
 class PlaylistTrack(BaseModel):
@@ -1228,8 +1234,24 @@ async def create_playlist(data: PlaylistCreate, user=Depends(get_user_by_token))
     if not name:
         raise HTTPException(400, "Введите название")
     new_id = max((p["id"] for p in db_cache["playlists"]), default=0) + 1
-    pl = {"id": new_id, "user_id": user["id"], "name": name, "track_ids": []}
+    pl = {"id": new_id, "user_id": user["id"], "name": name, "description": data.description.strip(), "track_ids": []}
     db_cache["playlists"].append(pl)
+    await save_db()
+    return pl
+
+
+@app.patch("/api/playlists/{pl_id}")
+async def update_playlist(pl_id: int, data: PlaylistUpdate, user=Depends(get_user_by_token)):
+    pl = next((p for p in db_cache["playlists"] if p["id"] == pl_id and p["user_id"] == user["id"]), None)
+    if not pl:
+        raise HTTPException(404, "Playlist not found")
+    if data.name is not None:
+        name = data.name.strip()
+        if not name:
+            raise HTTPException(400, "Введите название")
+        pl["name"] = name
+    if data.description is not None:
+        pl["description"] = data.description.strip()
     await save_db()
     return pl
 
