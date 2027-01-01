@@ -1111,15 +1111,13 @@ async def lifespan(app: FastAPI):
     polling_task = None
     if bot:
         try:
-            await bot.set_my_name(APP_NAME)
-            await bot.set_my_short_description(f"{APP_NAME} — быстрый поиск и загрузка музыки")
             await bot.set_my_commands([
                 BotCommand(command="start", description="Начать"),
                 BotCommand(command="search", description="Найти и скачать трек"),
                 BotCommand(command="help", description="Помощь"),
             ])
         except Exception as exc:
-            log.warning("Could not configure bot metadata: %s", exc)
+            log.warning("Could not set bot commands: %s", exc)
         polling_task = asyncio.create_task(dp.start_polling(bot, handle_signals=False))
     else:
         log.warning("BOT_TOKEN is not set — Telegram bot polling is disabled.")
