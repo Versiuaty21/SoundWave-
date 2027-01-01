@@ -1,15 +1,16 @@
 {
-  "name": "SoundWave",
-  "short_name": "SoundWave",
+  "name": "Анальный инструмент",
+  "short_name": "А. инструмент",
   "start_url": "/",
   "display": "standalone",
-  "background_color": "#0a0a0c",
-  "theme_color": "#0a0a0c",
+  "background_color": "#121212",
+  "theme_color": "#121212",
   "icons": [
     {
-      "src": "https://cdn-icons-png.flaticon.com/512/3844/3844724.png",
-      "sizes": "512x512",
-      "type": "image/png"
+      "src": "/static/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
     }
   ]
 }

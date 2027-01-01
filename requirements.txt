@@ -3,3 +3,5 @@ uvicorn
 aiogram>=3.4
 httpx
 python-multipart
+yt-dlp
+yt-dlp-yandex-music
